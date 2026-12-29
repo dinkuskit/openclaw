@@ -1,7 +1,7 @@
 # DinkusKit OpenClaw
 
 <p align="center">
-  <img alt="@dinkuskit/openclaw — Connect custom OpenClaw agents & gateways to EmDash CMS and DinkusKit stores" src=".github/assets/dinkusclaw-readme-banner-16x9.jpg" width="100%">
+  <img alt="@dinkuskit/openclaw — Connect custom OpenClaw agents & gateways to EmDash CMS and DinkusKit stores" src="https://github.com/dinkuskit/openclaw/blob/main/.github/assets/dinkusclaw-readme-banner-16x9.jpg?raw=true" width="100%">
 </p>
 
 Connect your own [OpenClaw](https://github.com/openclaw/openclaw) agent to
@@ -16,7 +16,7 @@ review suggested wording and keep publishing under your control.
 | **Native integration** | You run a trusted Astro host and need streaming responses and a persistent connection to your OpenClaw gateway. |
 
 The two profiles share one plugin identity and admin page. Install only one.
-The [installation guide](docs/guide.md#installation-profiles) explains the
+The [installation guide](https://github.com/dinkuskit/openclaw/blob/main/docs/guide.md#installation-profiles) explains the
 host setup and which features each profile supports.
 
 ## Pair an agent on a sandboxed site
@@ -35,4 +35,4 @@ Start with read-only access. When proposals are enabled, check the suggested
 wording before saving a draft. Approving a content edit gives the agent no
 extra authority to run commands on the gateway.
 
-[Permissions and approvals](docs/guide.md#security--authority-model) · [Agent templates](docs/guide.md#agent-templates--custom-harnesses-agents-template) · [Run the checks](docs/guide.md#verification) · [MIT license](LICENSE)
+[Permissions and approvals](https://github.com/dinkuskit/openclaw/blob/main/docs/guide.md#security--authority-model) · [Agent templates](https://github.com/dinkuskit/openclaw/blob/main/docs/guide.md#agent-templates--custom-harnesses-agents-template) · [Run the checks](https://github.com/dinkuskit/openclaw/blob/main/docs/guide.md#verification) · [MIT license](LICENSE)
