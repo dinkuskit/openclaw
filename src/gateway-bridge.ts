@@ -7,6 +7,7 @@ import {
 import type { EventFrame, HelloOk } from "@openclaw/gateway-protocol/frame-guards";
 import { GATEWAY_CLIENT_CAPS } from "@openclaw/gateway-protocol/client-info";
 import { PROTOCOL_VERSION } from "@openclaw/gateway-protocol/version";
+import { rethrowIfBudgetExhausted } from "./bridge-budget.js";
 import {
   getHostGatewayBridge,
   registerHostGatewayBridge,
@@ -484,7 +485,9 @@ class NodeOpenClawGatewayBridge implements HostGatewayBridge {
 
     const identity = this.ensureDeviceIdentity(connection.deviceIdentity);
     if (!connection.deviceIdentity && onDeviceCredentialsUpdated) {
-      await onDeviceCredentialsUpdated({ deviceIdentity: identity }).catch(() => {});
+      await onDeviceCredentialsUpdated({ deviceIdentity: identity }).catch(err => {
+        rethrowIfBudgetExhausted(err);
+      });
     }
 
     const tokenCandidate =
@@ -599,7 +602,9 @@ class NodeOpenClawGatewayBridge implements HostGatewayBridge {
             await onDeviceCredentialsUpdated?.({
               deviceToken: token,
               ...(hadBootstrap ? { clearBootstrapToken: true } : {}),
-            }).catch(() => {});
+            }).catch(err => {
+              rethrowIfBudgetExhausted(err);
+            });
           },
           clearDeviceAuthToken: () => {
             storedDeviceToken = undefined;
@@ -973,7 +978,10 @@ class NodeOpenClawGatewayBridge implements HostGatewayBridge {
       ? resolveSessionRpcAgentId(req.sessionKey, req.connection.agentId)
       : req.connection.agentId;
     await this.#ensureSubscribed(req.sessionKey, subscribeAgentId);
-    const refreshedAudience = await req.resolveLatestAudience?.().catch(() => undefined);
+    const refreshedAudience = await req.resolveLatestAudience?.().catch(err => {
+      rethrowIfBudgetExhausted(err);
+      return undefined;
+    });
     const effectiveAudience = this.#resolveEffectiveTurnAudience(req, seqAtStart, refreshedAudience);
     this.#sessionToConversation.set(req.sessionKey, {
       conversationId: req.conversationId,

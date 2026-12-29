@@ -1,4 +1,10 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
+import {
+  BRIDGE_BUDGET_SAFE_CEILING,
+  createBridgeBudgetGate,
+  rethrowIfBudgetExhausted,
+  type BridgeBudgetGate,
+} from "./bridge-budget.js";
 import { getHostGatewayBridge } from "./gateway-bridge-registry.js";
 import {
   PLAYGROUND_LOCKED_MESSAGE,
@@ -54,6 +60,9 @@ export {
 const EDITOR = 40;
 const ADMIN = 50;
 const PAIRING_CODE_TTL_MS = 15 * 60 * 1000;
+const MAX_COLLECTIONS_PER_TURN = 6;
+const MAX_PROPOSALS_VERIFIED_PER_TURN = 4;
+const MAX_PAIRED_PROPOSAL_PROBES_PER_TURN = 4;
 
 /**
  * Exclude SEO and live-publication metadata from initial draft-only operations
@@ -143,7 +152,7 @@ export function cleanInputText(value: unknown, max = 2000): string | undefined {
     : undefined;
 }
 
-export function resolveRequestOrigin(route: SandboxedRouteContext, ctx?: PluginContext): string {
+export function resolveRequestOrigin(route: SandboxedRouteContext, siteUrl?: string): string {
   const reqUrl = (route as unknown as { request?: { url?: string } }).request?.url;
   if (typeof reqUrl === "string") {
     try {
@@ -152,7 +161,6 @@ export function resolveRequestOrigin(route: SandboxedRouteContext, ctx?: PluginC
       // ignore malformed URL
     }
   }
-  const siteUrl = (ctx as unknown as { site?: { url?: string } } | undefined)?.site?.url;
   if (typeof siteUrl === "string" && siteUrl.startsWith("http")) {
     try {
       return new URL(siteUrl).origin;
@@ -181,26 +189,28 @@ export function buildPairingPromptString(siteOrigin: string, pairingCode: string
   ].join("\n");
 }
 
-export async function getOrCreatePairingCode(ctx: PluginContext): Promise<string> {
-  if (!ctx.kv) return csprngId("oc_pair_", 12);
-  const existing = await ctx.kv.get("pairing_code");
-  const expiresAt = await ctx.kv.get("pairing_code_expires_at");
+async function getOrCreatePairingCode(gate: BridgeBudgetGate): Promise<string> {
+  if (!gate.ctx.kv) return csprngId("oc_pair_", 12);
+  const existing = await gate.ctx.kv.get("pairing_code");
+  const expiresAt = await gate.ctx.kv.get("pairing_code_expires_at");
   const validExpiry =
     typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt > Date.now();
   if (typeof existing === "string" && existing.startsWith("oc_pair_") && validExpiry) {
     return existing;
   }
   const fresh = csprngId("oc_pair_", 12);
-  await ctx.kv.set("pairing_code", fresh);
-  await ctx.kv.set("pairing_code_expires_at", Date.now() + PAIRING_CODE_TTL_MS);
+  if (gate.canAfford(2)) {
+    await gate.ctx.kv.set("pairing_code", fresh);
+    await gate.ctx.kv.set("pairing_code_expires_at", Date.now() + PAIRING_CODE_TTL_MS);
+  }
   return fresh;
 }
 
-export async function rotateSitePairingCode(ctx: PluginContext): Promise<string> {
+async function rotateSitePairingCode(gate: BridgeBudgetGate): Promise<string> {
   const fresh = csprngId("oc_pair_", 12);
-  if (ctx.kv) {
-    await ctx.kv.set("pairing_code", fresh);
-    await ctx.kv.set("pairing_code_expires_at", Date.now() + PAIRING_CODE_TTL_MS);
+  if (gate.ctx.kv && gate.canAfford(2)) {
+    await gate.ctx.kv.set("pairing_code", fresh);
+    await gate.ctx.kv.set("pairing_code_expires_at", Date.now() + PAIRING_CODE_TTL_MS);
   }
   return fresh;
 }
@@ -321,9 +331,10 @@ export interface ConnectionSettingsReadState {
   playgroundLocked?: boolean;
 }
 
-export async function readConnectionSettingsState(
-  ctx: PluginContext,
+async function readConnectionSettingsState(
+  gate: BridgeBudgetGate,
   extraEnv?: Record<string, unknown>,
+  preloadedCollections?: SiteCollectionSummary[],
 ): Promise<ConnectionSettingsReadState> {
   const playgroundCfg = readPlaygroundEnvConfig(extraEnv);
   const resolveEnvFallback = async (): Promise<OpenClawConnection | null> => {
@@ -332,7 +343,7 @@ export async function readConnectionSettingsState(
     }
     const fallbackSlugs = playgroundCfg.enabledCollections
       ? playgroundCfg.enabledCollections
-      : (await listSiteCollections(ctx)).map(c => c.slug);
+      : (preloadedCollections ?? (await listSiteCollections(gate))).map(c => c.slug);
     return resolvePlaygroundConnection(fallbackSlugs, extraEnv);
   };
 
@@ -350,8 +361,9 @@ export async function readConnectionSettingsState(
   let raw: unknown;
   let readError: string | undefined;
   try {
-    raw = await ctx.settings.get("connection");
-  } catch {
+    raw = await gate.ctx.settings.get("connection");
+  } catch (err) {
+    rethrowIfBudgetExhausted(err);
     readError =
       "Stored OpenClaw credentials could not be read (check EMDASH_ENCRYPTION_KEY or storage health). Existing encrypted settings were preserved.";
   }
@@ -435,19 +447,19 @@ export async function readConnectionSettingsState(
   };
 }
 
-export async function readConnectionSettings(
-  ctx: PluginContext,
+async function readConnectionSettings(
+  gate: BridgeBudgetGate,
   extraEnv?: Record<string, unknown>,
 ): Promise<OpenClawConnection | null> {
-  return (await readConnectionSettingsState(ctx, extraEnv)).connection;
+  return (await readConnectionSettingsState(gate, extraEnv)).connection;
 }
 
 async function persistConnectionSettings(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   next: OpenClawConnection,
 ): Promise<void> {
-  const versioned = await ctx.settings.getVersioned("connection");
-  await ctx.settings.compareAndSet(
+  const versioned = await gate.ctx.settings.getVersioned("connection");
+  await gate.ctx.settings.compareAndSet(
     "connection",
     versioned?.revision ?? null,
     JSON.stringify(next),
@@ -455,44 +467,95 @@ async function persistConnectionSettings(
 }
 
 async function persistIssuedDeviceCredentials(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   expectedGatewayUrl: string,
   patch: {
     deviceIdentity?: OpenClawConnection["deviceIdentity"];
     deviceToken?: string;
     clearBootstrapToken?: boolean;
   },
+  extraEnv?: Record<string, unknown>,
 ): Promise<void> {
-  const latestState = await readConnectionSettingsState(ctx);
+  const playgroundCfg = readPlaygroundEnvConfig(extraEnv);
+  if (playgroundCfg.locked && playgroundCfg.gatewayUrl && playgroundCfg.gatewayToken) {
+    return;
+  }
+  if (!gate.canAfford(2)) {
+    return;
+  }
+  const versioned = await gate.ctx.settings.getVersioned("connection");
+  const raw = versioned?.value;
+  if (typeof raw !== "string" || !raw) {
+    return;
+  }
+  let parsed: Partial<OpenClawConnection>;
+  try {
+    parsed = JSON.parse(raw) as Partial<OpenClawConnection>;
+  } catch {
+    return;
+  }
   if (
-    latestState.error ||
-    !latestState.connection ||
-    latestState.fromPlaygroundEnv ||
-    latestState.playgroundLocked
+    typeof parsed.gatewayUrl !== "string" ||
+    !isSupportedGatewayUrl(parsed.gatewayUrl) ||
+    typeof parsed.agentId !== "string" ||
+    !parsed.agentId ||
+    typeof parsed.gatewayToken !== "string"
   ) {
     return;
   }
   if (
-    sanitizePublicGatewayUrl(latestState.connection.gatewayUrl) !==
+    sanitizePublicGatewayUrl(parsed.gatewayUrl) !==
     sanitizePublicGatewayUrl(expectedGatewayUrl)
   ) {
     return;
   }
+  const current: OpenClawConnection = {
+    gatewayUrl: parsed.gatewayUrl,
+    agentId: parsed.agentId,
+    gatewayToken: parsed.gatewayToken,
+    ...(typeof parsed.bootstrapToken === "string" && parsed.bootstrapToken
+      ? { bootstrapToken: parsed.bootstrapToken }
+      : {}),
+    ...(typeof parsed.deviceToken === "string" && parsed.deviceToken
+      ? { deviceToken: parsed.deviceToken }
+      : {}),
+    ...(parsed.deviceIdentity &&
+    typeof parsed.deviceIdentity.deviceId === "string" &&
+    typeof parsed.deviceIdentity.publicKeyPem === "string" &&
+    typeof parsed.deviceIdentity.privateKeyPem === "string"
+      ? { deviceIdentity: parsed.deviceIdentity }
+      : {}),
+    authorityMode:
+      parsed.authorityMode === "propose_with_approval"
+        ? "propose_with_approval"
+        : "read_only",
+    allowGatewayExecApprovals: playgroundCfg.locked
+      ? false
+      : parsed.allowGatewayExecApprovals === true,
+    ...(parsed.pairedAgentPoll === true ? { pairedAgentPoll: true } : {}),
+    enabledCollections: Array.isArray(parsed.enabledCollections)
+      ? parsed.enabledCollections.filter((item): item is string => typeof item === "string")
+      : ["pages", "products"],
+  };
   const next: OpenClawConnection = {
-    ...latestState.connection,
+    ...current,
     ...(patch.deviceIdentity ? { deviceIdentity: patch.deviceIdentity } : {}),
     ...(patch.deviceToken ? { deviceToken: patch.deviceToken } : {}),
   };
   if (patch.clearBootstrapToken) {
     delete next.bootstrapToken;
   }
-  await persistConnectionSettings(ctx, next);
+  await gate.ctx.settings.compareAndSet(
+    "connection",
+    versioned?.revision ?? null,
+    JSON.stringify(next),
+  );
 }
 
-export async function listSiteCollections(
-  ctx: PluginContext,
+async function listSiteCollections(
+  gate: BridgeBudgetGate,
 ): Promise<SiteCollectionSummary[]> {
-  const ext = ctx as unknown as ExtendedPluginContext;
+  const ext = gate.ctx as unknown as ExtendedPluginContext;
   try {
     if (ext.schema?.listCollections) {
       const cols = await ext.schema.listCollections();
@@ -511,7 +574,8 @@ export async function listSiteCollections(
         });
       }
     }
-  } catch {
+  } catch (err) {
+    rethrowIfBudgetExhausted(err);
     // Fall back to standard CMS collections.
   }
   return [
@@ -582,15 +646,17 @@ function summarizeItem(collection: string, raw: RawContentItem): CatalogEntrySum
 }
 
 async function hydratePendingDraftRevision(
-  ext: ExtendedPluginContext,
+  gate: BridgeBudgetGate,
   collection: string,
   raw: RawContentItem,
 ): Promise<RawContentItem> {
+  const ext = gate.ctx as unknown as ExtendedPluginContext;
   if (
     typeof raw.draftRevisionId !== "string" ||
     !raw.draftRevisionId ||
     raw.draftRevisionId === raw.liveRevisionId ||
-    !ext.content?.getRevision
+    !ext.content?.getRevision ||
+    !gate.canAfford(1)
   ) {
     return raw;
   }
@@ -605,38 +671,38 @@ async function hydratePendingDraftRevision(
       ...raw,
       data: { ...(raw.data ?? {}), ...cleanDraftData },
     };
-  } catch {
+  } catch (err) {
+    rethrowIfBudgetExhausted(err);
     return raw;
   }
 }
 
 async function listCollectionItems(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   collection: string,
   limit = 15,
-): Promise<{ items: CatalogEntrySummary[]; durationMs: number }> {
+): Promise<{ items: CatalogEntrySummary[]; rawItems: RawContentItem[]; durationMs: number }> {
   const start = Date.now();
-  const ext = ctx as unknown as ExtendedPluginContext;
+  const ext = gate.ctx as unknown as ExtendedPluginContext;
   if (!ext.content?.list) {
-    return { items: [], durationMs: Date.now() - start };
+    return { items: [], rawItems: [], durationMs: Date.now() - start };
   }
   try {
     const res = await ext.content.list(collection, { limit });
     const rawItems = Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : [];
-    const hydrated = await Promise.all(
-      rawItems.map(item => hydratePendingDraftRevision(ext, collection, item)),
-    );
     return {
-      items: hydrated.map(item => summarizeItem(collection, item)),
+      items: rawItems.map(item => summarizeItem(collection, item)),
+      rawItems,
       durationMs: Math.max(1, Date.now() - start),
     };
-  } catch {
-    return { items: [], durationMs: Math.max(1, Date.now() - start) };
+  } catch (err) {
+    rethrowIfBudgetExhausted(err);
+    return { items: [], rawItems: [], durationMs: Math.max(1, Date.now() - start) };
   }
 }
 
 async function getSingleContentItem(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   collection: string,
   entryId: string,
   locale?: string,
@@ -647,20 +713,21 @@ async function getSingleContentItem(
   hasContentGet: boolean;
 }> {
   const start = Date.now();
-  const ext = ctx as unknown as ExtendedPluginContext;
+  const ext = gate.ctx as unknown as ExtendedPluginContext;
   if (!ext.content?.get) {
     return { item: null, raw: null, durationMs: Date.now() - start, hasContentGet: false };
   }
   try {
     const raw = await ext.content.get(collection, entryId, locale ? { locale } : undefined);
-    const hydrated = raw ? await hydratePendingDraftRevision(ext, collection, raw) : null;
+    const hydrated = raw ? await hydratePendingDraftRevision(gate, collection, raw) : null;
     return {
       item: hydrated ? summarizeItem(collection, hydrated) : null,
       raw: hydrated,
       durationMs: Math.max(1, Date.now() - start),
       hasContentGet: true,
     };
-  } catch {
+  } catch (err) {
+    rethrowIfBudgetExhausted(err);
     return {
       item: null,
       raw: null,
@@ -674,11 +741,29 @@ const MAX_PERSONAL_THREADS_PER_USER = 40;
 const MAX_SHARED_THREADS = 80;
 const MAX_TOTAL_THREADS = 240;
 
-async function loadThreads(ctx: PluginContext): Promise<ConversationThread[]> {
-  if (!ctx.kv) return [];
-  const raw = await ctx.kv.get("chat_threads_v2");
+async function loadThreads(gate: BridgeBudgetGate): Promise<ConversationThread[]> {
+  if (!gate.ctx.kv) return [];
+  const raw = await gate.ctx.kv.get("chat_threads_v2");
   if (!Array.isArray(raw)) return [];
   return raw as ConversationThread[];
+}
+
+function wouldRetainThreadsEvictAnything(threads: ConversationThread[]): boolean {
+  if (threads.length > MAX_TOTAL_THREADS) return true;
+  let sharedCount = 0;
+  const personalCounts = new Map<string, number>();
+  for (const t of threads) {
+    if (!t?.conversationId) continue;
+    if (t.visibility === "shared" || !t.ownerUserId) {
+      sharedCount += 1;
+      if (sharedCount > MAX_SHARED_THREADS) return true;
+    } else {
+      const nextCount = (personalCounts.get(t.ownerUserId) ?? 0) + 1;
+      if (nextCount > MAX_PERSONAL_THREADS_PER_USER) return true;
+      personalCounts.set(t.ownerUserId, nextCount);
+    }
+  }
+  return false;
 }
 
 function retainThreads(
@@ -750,39 +835,72 @@ function isProposalUnresolved(status: ProposalLifecycleStatus): boolean {
   return status !== "applied" && status !== "rejected" && status !== "superseded";
 }
 
-async function collectProtectedConversationIds(ctx: PluginContext): Promise<Set<string>> {
+function wouldThreadMutationPotentiallyEvict(threads: ConversationThread[]): boolean {
+  if (threads.length >= MAX_TOTAL_THREADS - 2) return true;
+  let sharedCount = 0;
+  const personalCounts = new Map<string, number>();
+  for (const t of threads) {
+    if (!t?.conversationId) continue;
+    if (t.visibility === "shared" || !t.ownerUserId) {
+      sharedCount += 1;
+      if (sharedCount >= MAX_SHARED_THREADS - 2) return true;
+    } else {
+      const nextCount = (personalCounts.get(t.ownerUserId) ?? 0) + 1;
+      if (nextCount >= MAX_PERSONAL_THREADS_PER_USER - 2) return true;
+      personalCounts.set(t.ownerUserId, nextCount);
+    }
+  }
+  return false;
+}
+
+async function collectProtectedConversationIds(
+  gate: BridgeBudgetGate,
+): Promise<{ protectedIds: Set<string>; complete: boolean }> {
   const protectedIds = new Set<string>();
-  if (ctx.kv) {
-    const v2Proposals = normalizeV2Proposals(await ctx.kv.get("revision_proposals_v2"));
-    for (const p of v2Proposals) {
-      if (
-        typeof p.conversationId === "string" &&
-        p.conversationId &&
-        isProposalUnresolved(p.status)
-      ) {
-        protectedIds.add(p.conversationId);
-      }
-    }
-    const legacyPending = await ctx.kv.get("pending_proposals");
-    if (Array.isArray(legacyPending)) {
-      for (const item of legacyPending) {
+  let complete = true;
+  if (gate.ctx.kv) {
+    if (gate.canAfford(1)) {
+      const v2Proposals = normalizeV2Proposals(await gate.ctx.kv.get("revision_proposals_v2"));
+      for (const p of v2Proposals) {
         if (
-          item &&
-          typeof item === "object" &&
-          typeof (item as Record<string, unknown>).conversationId === "string" &&
-          ((item as Record<string, unknown>).conversationId as string).length > 0
+          typeof p.conversationId === "string" &&
+          p.conversationId &&
+          isProposalUnresolved(p.status)
         ) {
-          protectedIds.add((item as Record<string, unknown>).conversationId as string);
+          protectedIds.add(p.conversationId);
         }
       }
+    } else {
+      complete = false;
     }
-    const persistedApprovals = await ctx.kv.get("gateway_exec_approvals_v1");
-    if (Array.isArray(persistedApprovals)) {
-      for (const a of persistedApprovals as GatewayExecApproval[]) {
-        if (a?.status === "pending" && typeof a.conversationId === "string" && a.conversationId) {
-          protectedIds.add(a.conversationId);
+    if (gate.canAfford(1)) {
+      const legacyPending = await gate.ctx.kv.get("pending_proposals");
+      if (Array.isArray(legacyPending)) {
+        for (const item of legacyPending) {
+          if (
+            item &&
+            typeof item === "object" &&
+            typeof (item as Record<string, unknown>).conversationId === "string" &&
+            ((item as Record<string, unknown>).conversationId as string).length > 0
+          ) {
+            protectedIds.add((item as Record<string, unknown>).conversationId as string);
+          }
         }
       }
+    } else {
+      complete = false;
+    }
+    if (gate.canAfford(1)) {
+      const persistedApprovals = await gate.ctx.kv.get("gateway_exec_approvals_v1");
+      if (Array.isArray(persistedApprovals)) {
+        for (const a of persistedApprovals as GatewayExecApproval[]) {
+          if (a?.status === "pending" && typeof a.conversationId === "string" && a.conversationId) {
+            protectedIds.add(a.conversationId);
+          }
+        }
+      }
+    } else {
+      complete = false;
     }
   }
   const bridge = getHostGatewayBridge();
@@ -793,40 +911,95 @@ async function collectProtectedConversationIds(ctx: PluginContext): Promise<Set<
       }
     }
   }
-  return protectedIds;
+  return { protectedIds, complete };
 }
 
 async function saveThreads(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   threads: ConversationThread[],
   preserveIds: Iterable<string> = [],
+  options?: {
+    protectedIds?: ReadonlySet<string>;
+    skipProtectedLookup?: boolean;
+    protectionComplete?: boolean;
+  },
 ): Promise<ConversationThread[]> {
-  const protectedIds = await collectProtectedConversationIds(ctx);
+  const protectedIds = new Set<string>(options?.protectedIds ?? []);
+  let protectionComplete = options?.protectionComplete ?? true;
+  if (!options?.skipProtectedLookup && wouldRetainThreadsEvictAnything(threads)) {
+    const writeScope = gate.ctx.kv ? gate.tryReserve(1, "save_threads_kv_set") : null;
+    const collected = await collectProtectedConversationIds(gate);
+    for (const id of collected.protectedIds) protectedIds.add(id);
+    protectionComplete = collected.complete;
+    for (const id of preserveIds) protectedIds.add(id);
+    const retained = protectionComplete ? retainThreads(threads, protectedIds) : threads;
+    if (writeScope) {
+      await writeScope.use(async s => {
+        await s.ctx.kv!.set("chat_threads_v2", retained);
+      });
+    } else if (gate.ctx.kv && gate.canAfford(1)) {
+      await gate.ctx.kv.set("chat_threads_v2", retained);
+    }
+    return retained;
+  }
   for (const id of preserveIds) protectedIds.add(id);
-  const retained = retainThreads(threads, protectedIds);
-  if (ctx.kv) {
-    await ctx.kv.set("chat_threads_v2", retained);
+  const retained =
+    !wouldRetainThreadsEvictAnything(threads) || protectionComplete
+      ? retainThreads(threads, protectedIds)
+      : threads;
+  if (gate.ctx.kv) {
+    await gate.ctx.kv.set("chat_threads_v2", retained);
   }
   return retained;
 }
 
 async function mutateThreads<T>(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   preserveIds: Iterable<string>,
   mutator: (
     current: ConversationThread[],
     protectedIds: ReadonlySet<string>,
+    canEvict: boolean,
   ) =>
-    | Promise<{ threads: ConversationThread[]; result: T }>
-    | { threads: ConversationThread[]; result: T },
+    | Promise<{ threads: ConversationThread[]; result: T; skipSave?: boolean }>
+    | { threads: ConversationThread[]; result: T; skipSave?: boolean },
 ): Promise<T> {
   return await withOpenClawStorageLock("threads", async () => {
-    const current = await loadThreads(ctx);
-    const protectedIds = await collectProtectedConversationIds(ctx);
-    for (const id of preserveIds) protectedIds.add(id);
-    const { threads: next, result } = await mutator(current, protectedIds);
-    await saveThreads(ctx, next, protectedIds);
-    return result;
+    const writeScope = gate.ctx.kv ? gate.tryReserve(1, "mutate_threads_kv_set") : null;
+    try {
+      const current = await loadThreads(gate);
+      let collectedProtected = false;
+      let protectionComplete = true;
+      const protectedIds = new Set<string>(preserveIds);
+      if (wouldThreadMutationPotentiallyEvict(current)) {
+        collectedProtected = true;
+        const collected = await collectProtectedConversationIds(gate);
+        for (const id of collected.protectedIds) protectedIds.add(id);
+        protectionComplete = collected.complete;
+      }
+      const { threads: next, result, skipSave } = await mutator(
+        current,
+        protectedIds,
+        protectionComplete,
+      );
+      if (!skipSave) {
+        if (wouldRetainThreadsEvictAnything(next) && !collectedProtected) {
+          collectedProtected = true;
+          const collected = await collectProtectedConversationIds(gate);
+          for (const id of collected.protectedIds) protectedIds.add(id);
+          protectionComplete = collected.complete;
+        }
+        const writeGate = writeScope ? writeScope.asGate() : gate;
+        await saveThreads(writeGate, next, protectedIds, {
+          protectedIds,
+          skipProtectedLookup: true,
+          protectionComplete,
+        });
+      }
+      return result;
+    } finally {
+      writeScope?.release();
+    }
   });
 }
 
@@ -880,7 +1053,7 @@ function checkProposalConnectionScope(
 }
 
 async function hydrateLegacyPendingProposal(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   item: Record<string, unknown>,
   fallbackIdx: number,
   connection: OpenClawConnection | null,
@@ -928,7 +1101,7 @@ async function hydrateLegacyPendingProposal(
   ];
 
   if (entryId !== "current") {
-    const { item: stored } = await getSingleContentItem(ctx, collection, entryId);
+    const { item: stored } = await getSingleContentItem(gate, collection, entryId);
     if (stored) {
       entrySlug = stored.slug;
       entryTitle = stored.title;
@@ -987,19 +1160,43 @@ function retainRevisionProposals(proposals: RevisionProposal[]): RevisionProposa
   return [...unresolved, ...resolved.slice(0, Math.max(0, 80 - unresolved.length))];
 }
 
-export async function loadRevisionProposals(ctx: PluginContext): Promise<RevisionProposal[]> {
-  if (!ctx.kv) return [];
+async function loadRevisionProposalsWithMeta(
+  gate: BridgeBudgetGate,
+  options?: {
+    preloadedConnState?: ConnectionSettingsReadState;
+    maxHydratePerInvocation?: number;
+  },
+): Promise<{ proposals: RevisionProposal[]; legacyMigrationPending: boolean }> {
+  if (!gate.ctx.kv) return { proposals: [], legacyMigrationPending: false };
+
+  const rawLegacySnapshot = await gate.ctx.kv.get("pending_proposals");
+  if (!Array.isArray(rawLegacySnapshot) || rawLegacySnapshot.length === 0) {
+    return {
+      proposals: normalizeV2Proposals(await gate.ctx.kv.get("revision_proposals_v2")),
+      legacyMigrationPending: false,
+    };
+  }
+  let legacySnapshot: unknown[] = rawLegacySnapshot;
+
+  const connState =
+    options?.preloadedConnState ??
+    (gate.canAfford(1) ? await readConnectionSettingsState(gate) : { connection: null });
+  const v2Snapshot = gate.canAfford(1)
+    ? normalizeV2Proposals(await gate.ctx.kv.get("revision_proposals_v2"))
+    : [];
+  const knownIds = new Set(v2Snapshot.map(p => p.proposalId));
+  let currentMerged = v2Snapshot;
+  const maxHydrate = options?.maxHydratePerInvocation ?? 8;
+  let hydratedTotal = 0;
 
   for (let pass = 0; pass < 3; pass++) {
-    const legacySnapshot = await ctx.kv.get("pending_proposals");
-    if (!Array.isArray(legacySnapshot) || legacySnapshot.length === 0) {
-      return normalizeV2Proposals(await ctx.kv.get("revision_proposals_v2"));
+    const migrationTail = gate.tryReserve(4, `legacy_proposal_migration_${pass}`);
+    if (!migrationTail) {
+      return { proposals: currentMerged, legacyMigrationPending: true };
     }
 
-    const connState = await readConnectionSettingsState(ctx);
-    const v2Snapshot = normalizeV2Proposals(await ctx.kv.get("revision_proposals_v2"));
-    const knownIds = new Set(v2Snapshot.map(p => p.proposalId));
     const hydratedById = new Map<string, RevisionProposal>();
+    let deferredInPass = false;
 
     for (let idx = 0; idx < legacySnapshot.length; idx++) {
       const rawItem = legacySnapshot[idx];
@@ -1007,110 +1204,151 @@ export async function loadRevisionProposals(ctx: PluginContext): Promise<Revisio
       const rec = rawItem as Record<string, unknown>;
       const id = typeof rec.proposalId === "string" ? rec.proposalId : `prop_legacy_${idx}`;
       if (knownIds.has(id) || hydratedById.has(id)) continue;
-      hydratedById.set(id, await hydrateLegacyPendingProposal(ctx, rec, idx, connState.connection));
+
+      const entryId = typeof rec.entryId === "string" ? rec.entryId : "current";
+      const lookupCost = entryId !== "current" ? 2 : 0;
+      const safeRemaining = gate.safeRemaining(BRIDGE_BUDGET_SAFE_CEILING);
+      if (
+        hydratedTotal >= maxHydrate ||
+        (lookupCost > 0 && (safeRemaining < lookupCost || !gate.canAfford(lookupCost)))
+      ) {
+        deferredInPass = true;
+        break;
+      }
+
+      const built = await hydrateLegacyPendingProposal(gate, rec, idx, connState.connection);
+      hydratedById.set(id, built);
+      knownIds.add(id);
+      hydratedTotal += 1;
     }
 
-    const { merged, hasUnprocessed } = await withOpenClawStorageLock("proposals", async () => {
-      const freshV2 = normalizeV2Proposals(await ctx.kv!.get("revision_proposals_v2"));
-      const freshLegacyRaw = await ctx.kv!.get("pending_proposals");
-      const freshLegacy = Array.isArray(freshLegacyRaw) ? freshLegacyRaw : [];
-      const freshExistingIds = new Set(freshV2.map(p => p.proposalId));
+    const { merged, remainingLegacy } = await migrationTail.use(async tail => {
+      return await withOpenClawStorageLock("proposals", async () => {
+        const freshV2 = normalizeV2Proposals(await tail.ctx.kv!.get("revision_proposals_v2"));
+        const freshLegacyRaw = await tail.ctx.kv!.get("pending_proposals");
+        const freshLegacy = Array.isArray(freshLegacyRaw) ? freshLegacyRaw : [];
+        const freshExistingIds = new Set(freshV2.map(p => p.proposalId));
 
-      const toPrepend: RevisionProposal[] = [];
-      for (const [id, built] of hydratedById) {
-        if (!freshExistingIds.has(id)) {
-          freshExistingIds.add(id);
-          toPrepend.push(built);
+        const toPrepend: RevisionProposal[] = [];
+        for (const [id, built] of hydratedById) {
+          if (!freshExistingIds.has(id)) {
+            freshExistingIds.add(id);
+            toPrepend.push(built);
+          }
         }
-      }
 
-      const nextV2 =
-        toPrepend.length > 0 ? retainRevisionProposals([...toPrepend, ...freshV2]) : freshV2;
-      if (toPrepend.length > 0) {
-        await ctx.kv!.set("revision_proposals_v2", nextV2);
-      }
-      const retainedIds = new Set(nextV2.map(p => p.proposalId));
+        const nextV2 =
+          toPrepend.length > 0 ? retainRevisionProposals([...toPrepend, ...freshV2]) : freshV2;
+        if (toPrepend.length > 0) {
+          await tail.ctx.kv!.set("revision_proposals_v2", nextV2);
+        }
+        const retainedIds = new Set(nextV2.map(p => p.proposalId));
 
-      const remainingLegacy = freshLegacy.filter((rawItem, idx) => {
-        if (!rawItem || typeof rawItem !== "object") return false;
-        const rec = rawItem as Record<string, unknown>;
-        const id = typeof rec.proposalId === "string" ? rec.proposalId : `prop_legacy_${idx}`;
-        return !retainedIds.has(id);
+        const remaining = freshLegacy.filter((rawItem, idx) => {
+          if (!rawItem || typeof rawItem !== "object") return false;
+          const rec = rawItem as Record<string, unknown>;
+          const id = typeof rec.proposalId === "string" ? rec.proposalId : `prop_legacy_${idx}`;
+          return !retainedIds.has(id);
+        });
+
+        if (remaining.length === 0) {
+          if (freshLegacy.length > 0) {
+            await tail.ctx.kv!.delete("pending_proposals");
+          }
+        } else {
+          await tail.ctx.kv!.set("pending_proposals", remaining);
+        }
+
+        return { merged: nextV2, remainingLegacy: remaining };
       });
-
-      if (remainingLegacy.length === 0) {
-        if (freshLegacy.length > 0) {
-          await ctx.kv!.delete("pending_proposals");
-        }
-      } else {
-        await ctx.kv!.set("pending_proposals", remainingLegacy);
-      }
-
-      return { merged: nextV2, hasUnprocessed: remainingLegacy.length > 0 };
     });
 
-    if (!hasUnprocessed) {
-      return merged;
+    currentMerged = merged;
+    if (remainingLegacy.length === 0) {
+      return { proposals: merged, legacyMigrationPending: false };
     }
+    if (deferredInPass) {
+      return { proposals: merged, legacyMigrationPending: true };
+    }
+    const nextItemNeedsLookup = remainingLegacy.some(
+      rawItem =>
+        rawItem &&
+        typeof rawItem === "object" &&
+        typeof (rawItem as Record<string, unknown>).entryId === "string" &&
+        (rawItem as Record<string, unknown>).entryId !== "current",
+    );
+    const minNextPassCost = 4 + (nextItemNeedsLookup ? 2 : 0);
+    const safeNextRemaining = gate.safeRemaining(BRIDGE_BUDGET_SAFE_CEILING);
+    if (safeNextRemaining < minNextPassCost || !gate.canAfford(minNextPassCost)) {
+      return { proposals: merged, legacyMigrationPending: true };
+    }
+    legacySnapshot = remainingLegacy;
   }
 
-  return normalizeV2Proposals(await ctx.kv.get("revision_proposals_v2"));
+  return { proposals: currentMerged, legacyMigrationPending: true };
 }
 
-export async function saveRevisionProposals(
-  ctx: PluginContext,
+async function loadRevisionProposals(
+  gate: BridgeBudgetGate,
+  options?: { preloadedConnState?: ConnectionSettingsReadState },
+): Promise<RevisionProposal[]> {
+  return (await loadRevisionProposalsWithMeta(gate, options)).proposals;
+}
+
+async function saveRevisionProposals(
+  gate: BridgeBudgetGate,
   proposals: RevisionProposal[],
 ): Promise<void> {
-  if (!ctx.kv) return;
-  await ctx.kv.set("revision_proposals_v2", retainRevisionProposals(proposals));
+  if (!gate.ctx.kv) return;
+  await gate.ctx.kv.set("revision_proposals_v2", retainRevisionProposals(proposals));
 }
 
-async function loadPersistedExecApprovals(ctx: PluginContext): Promise<GatewayExecApproval[]> {
-  if (!ctx.kv) return [];
-  const raw = await ctx.kv.get("gateway_exec_approvals_v1");
+async function loadPersistedExecApprovals(gate: BridgeBudgetGate): Promise<GatewayExecApproval[]> {
+  if (!gate.ctx.kv) return [];
+  const raw = await gate.ctx.kv.get("gateway_exec_approvals_v1");
   return Array.isArray(raw) ? (raw as GatewayExecApproval[]) : [];
 }
 
 async function savePersistedExecApprovals(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   approvals: GatewayExecApproval[],
 ): Promise<void> {
-  if (!ctx.kv) return;
+  if (!gate.ctx.kv) return;
   const pending = approvals.filter(a => a.status === "pending");
   const resolved = approvals.filter(a => a.status !== "pending");
   const retained = [...pending, ...resolved.slice(0, Math.max(0, 50 - pending.length))];
-  await ctx.kv.set("gateway_exec_approvals_v1", retained);
+  await gate.ctx.kv.set("gateway_exec_approvals_v1", retained);
 }
 
 async function upsertPersistedExecApprovals(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   incoming: GatewayExecApproval[],
 ): Promise<GatewayExecApproval[]> {
-  if (incoming.length === 0) return await loadPersistedExecApprovals(ctx);
+  if (incoming.length === 0) return await loadPersistedExecApprovals(gate);
   return await withOpenClawStorageLock("approvals", async () => {
-    const persisted = await loadPersistedExecApprovals(ctx);
+    const persisted = await loadPersistedExecApprovals(gate);
     const byId = new Map<string, GatewayExecApproval>();
     for (const item of persisted) byId.set(item.approvalId, item);
     for (const item of incoming) byId.set(item.approvalId, item);
     const merged = [...byId.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    await savePersistedExecApprovals(ctx, merged);
+    await savePersistedExecApprovals(gate, merged);
     return merged;
   });
 }
 
-async function mergeExecApprovals(ctx: PluginContext): Promise<GatewayExecApproval[]> {
+async function mergeExecApprovals(gate: BridgeBudgetGate): Promise<GatewayExecApproval[]> {
   const bridge = getHostGatewayBridge();
   const live = bridge ? bridge.listLiveApprovals() : [];
-  if (live.length === 0) return await loadPersistedExecApprovals(ctx);
-  return await upsertPersistedExecApprovals(ctx, live);
+  if (live.length === 0) return await loadPersistedExecApprovals(gate);
+  return await upsertPersistedExecApprovals(gate, live);
 }
 
 async function loadAutomations(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   collections: SiteCollectionSummary[],
 ): Promise<AutomationRule[]> {
-  if (ctx.kv) {
-    const saved = await ctx.kv.get("openclaw_automations_v1");
+  if (gate.ctx.kv) {
+    const saved = await gate.ctx.kv.get("openclaw_automations_v1");
     if (Array.isArray(saved) && saved.length > 0) {
       return saved as AutomationRule[];
     }
@@ -1137,9 +1375,6 @@ async function loadAutomations(
       enabled: false,
     },
   ];
-  if (ctx.kv) {
-    await ctx.kv.set("openclaw_automations_v1", defaults);
-  }
   return defaults;
 }
 
@@ -1372,7 +1607,7 @@ function sanitizeHttpGatewayErrorMessage(raw: string): string {
 }
 
 async function tryExternalHttpGatewayTurn(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   connection: OpenClawConnection,
   prompt: string,
   options: HttpGatewayTurnOptions,
@@ -1412,8 +1647,8 @@ async function tryExternalHttpGatewayTurn(
   const httpFetch =
     trustedLoopback && typeof globalThis.fetch === "function"
       ? globalThis.fetch.bind(globalThis)
-      : ctx?.http?.fetch
-        ? ctx.http.fetch.bind(ctx.http)
+      : gate.ctx?.http?.fetch
+        ? gate.ctx.http.fetch.bind(gate.ctx.http)
         : typeof globalThis.fetch === "function"
           ? globalThis.fetch.bind(globalThis)
           : null;
@@ -1503,6 +1738,7 @@ async function tryExternalHttpGatewayTurn(
       errorMessage: "HTTP Gateway returned an empty completion response.",
     };
   } catch (err) {
+    rethrowIfBudgetExhausted(err);
     return {
       ok: false,
       errorMessage:
@@ -1710,97 +1946,175 @@ function ensureUserThreads(
   return { threads: next, addedIds, reboundIds };
 }
 
-export async function buildWorkspaceSnapshot(
+export interface WorkspaceSnapshotPreloaded {
+  extraEnv?: Record<string, unknown>;
+  siteOrigin?: string;
+  siteName?: string;
+  connState?: ConnectionSettingsReadState;
+  pairingCode?: string;
+  collections?: SiteCollectionSummary[];
+  entriesByCollection?: Map<string, CatalogEntrySummary[]>;
+  threads?: ConversationThread[];
+  proposals?: RevisionProposal[];
+  legacyMigrationPending?: boolean;
+  execApprovals?: GatewayExecApproval[];
+  automations?: AutomationRule[];
+  deferredQueryCollections?: string[];
+}
+
+async function buildWorkspaceSnapshot(
+  gate: BridgeBudgetGate,
   route: SandboxedRouteContext,
-  ctx: PluginContext,
   preferredConversationId?: string,
   boundEntry?: BoundEntryRef,
+  preloaded?: WorkspaceSnapshotPreloaded,
 ): Promise<OpenClawWorkspaceSnapshot> {
   const userRole = route.user?.role ?? 0;
   const currentUserId = route.user?.id || "anonymous";
   const isAdmin = userRole >= ADMIN;
-  const siteOrigin = resolveRequestOrigin(route, ctx);
-  const siteName =
-    (ctx as unknown as { site?: { name?: string } }).site?.name ?? "EmDash Store";
-  const extraEnv = extractRouteRuntimeEnv(route) ?? extractRouteRuntimeEnv(ctx);
+  const siteOrigin = preloaded?.siteOrigin ?? resolveRequestOrigin(route, gate.ctx.site?.url);
+  const siteName = preloaded?.siteName ?? gate.ctx.site?.name ?? "EmDash Store";
+  const extraEnv = preloaded?.extraEnv ?? extractRouteRuntimeEnv(route);
   const visitorHash = await resolvePlaygroundVisitorHash(route);
-  const connState = await readConnectionSettingsState(ctx, extraEnv);
+  const connState =
+    preloaded?.connState ??
+    (await readConnectionSettingsState(gate, extraEnv, preloaded?.collections));
   const connection = connState.connection;
   const playgroundLocked = Boolean(connState.playgroundLocked);
   const playgroundMode = Boolean(connState.fromPlaygroundEnv || playgroundLocked);
-  const pairingCode = isAdmin && !playgroundLocked ? await getOrCreatePairingCode(ctx) : "";
-  const collections = await listSiteCollections(ctx);
+  const pairingCode =
+    isAdmin && !playgroundLocked
+      ? (preloaded?.pairingCode ?? (await getOrCreatePairingCode(gate)))
+      : "";
+  const collections = preloaded?.collections ?? (await listSiteCollections(gate));
 
   const visibleSlugs = connection
     ? collections.filter(c => connection.enabledCollections.includes(c.slug)).map(c => c.slug)
     : collections.map(c => c.slug);
 
-  const entriesPreview: CatalogEntrySummary[] = [];
-  const enrichedCollections: SiteCollectionSummary[] = [];
+  const entriesByCollection = new Map<string, CatalogEntrySummary[]>(
+    preloaded?.entriesByCollection ?? [],
+  );
 
-  for (const col of collections) {
-    if (visibleSlugs.includes(col.slug)) {
-      const { items } = await listCollectionItems(ctx, col.slug, 12);
-      enrichedCollections.push({ ...col, entryCount: items.length });
-      entriesPreview.push(...items);
-    } else {
-      enrichedCollections.push(col);
-    }
+  if (
+    boundEntry &&
+    !boundEntry.title &&
+    visibleSlugs.includes(boundEntry.collection) &&
+    !entriesByCollection.has(boundEntry.collection) &&
+    gate.canAfford(10)
+  ) {
+    const { items } = await listCollectionItems(gate, boundEntry.collection, 12);
+    entriesByCollection.set(boundEntry.collection, items);
   }
 
   const agentId = connection?.agentId ?? "openclaw";
-  let allThreads = await loadThreads(ctx);
+  let allThreads = preloaded?.threads ?? (await loadThreads(gate));
+  const previewForEnsure = [...entriesByCollection.values()].flat();
   const initialEnsure = ensureUserThreads(
     allThreads,
     currentUserId,
     agentId,
-    enrichedCollections,
-    entriesPreview,
+    collections,
+    previewForEnsure,
     boundEntry,
     visitorHash,
   );
   if (initialEnsure.addedIds.length > 0 || initialEnsure.reboundIds.length > 0) {
-    allThreads = await mutateThreads(
-      ctx,
-      [...initialEnsure.addedIds, ...initialEnsure.reboundIds],
-      (current, protectedIds) => {
-        const reEnsured = ensureUserThreads(
-          current,
-          currentUserId,
-          agentId,
-          enrichedCollections,
-          entriesPreview,
-          boundEntry,
-          visitorHash,
-        );
-        const retained = retainThreads(reEnsured.threads, [
-          ...protectedIds,
-          ...initialEnsure.addedIds,
-          ...initialEnsure.reboundIds,
-          ...reEnsured.addedIds,
-          ...reEnsured.reboundIds,
-        ]);
-        return { threads: retained, result: retained };
-      },
-    );
+    if (gate.canAfford(2)) {
+      allThreads = await mutateThreads(
+        gate,
+        [...initialEnsure.addedIds, ...initialEnsure.reboundIds],
+        (current, protectedIds, canEvict) => {
+          const reEnsured = ensureUserThreads(
+            current,
+            currentUserId,
+            agentId,
+            collections,
+            previewForEnsure,
+            boundEntry,
+            visitorHash,
+          );
+          const allPreserve = [
+            ...protectedIds,
+            ...initialEnsure.addedIds,
+            ...initialEnsure.reboundIds,
+            ...reEnsured.addedIds,
+            ...reEnsured.reboundIds,
+          ];
+          const retained = canEvict
+            ? retainThreads(reEnsured.threads, allPreserve)
+            : reEnsured.threads;
+          return { threads: retained, result: retained };
+        },
+      );
+    } else {
+      allThreads = initialEnsure.threads;
+    }
   }
 
   const visibleThreads = allThreads.filter(t => isThreadVisibleToUser(t, currentUserId));
   const visibleConvIds = new Set(visibleThreads.map(t => t.conversationId));
 
-  const allProposals = await loadRevisionProposals(ctx);
+  let allProposals: RevisionProposal[];
+  let legacyMigrationPending = preloaded?.legacyMigrationPending ?? false;
+  if (preloaded?.proposals) {
+    allProposals = preloaded.proposals;
+  } else {
+    const neededAfterProposals =
+      (preloaded?.execApprovals ? 0 : 1) + (preloaded?.automations ? 0 : 1);
+    const tailScope =
+      neededAfterProposals > 0 && gate.canAfford(neededAfterProposals + 2)
+        ? gate.tryReserve(neededAfterProposals, "snapshot_approvals_automations")
+        : null;
+    const proposalsRes = gate.canAfford(2)
+      ? await loadRevisionProposalsWithMeta(gate, { preloadedConnState: connState })
+      : { proposals: [], legacyMigrationPending: true };
+    allProposals = proposalsRes.proposals;
+    legacyMigrationPending = proposalsRes.legacyMigrationPending;
+    tailScope?.release();
+  }
   const visibleProposals = allProposals.filter(
     p => visibleConvIds.has(p.conversationId) || p.conversationId === "conv_default",
   );
 
-  const allExecApprovals = await mergeExecApprovals(ctx);
+  const allExecApprovals =
+    preloaded?.execApprovals ??
+    (gate.canAfford(1) ? await mergeExecApprovals(gate) : []);
   const visibleApprovals = allExecApprovals.filter(
     a =>
       visibleConvIds.has(a.conversationId) ||
       (isAdmin && a.conversationId === "conv_catalog_overview"),
   );
 
-  const automations = await loadAutomations(ctx, enrichedCollections);
+  const automations =
+    preloaded?.automations ??
+    (gate.canAfford(1) ? await loadAutomations(gate, collections) : []);
+
+  const entriesPreview: CatalogEntrySummary[] = [];
+  const enrichedCollections: SiteCollectionSummary[] = [];
+  const pendingCollectionSlugs: string[] = [];
+  let previewBudget = gate.safeRemaining(BRIDGE_BUDGET_SAFE_CEILING);
+
+  for (const col of collections) {
+    if (entriesByCollection.has(col.slug)) {
+      const items = entriesByCollection.get(col.slug)!;
+      enrichedCollections.push({ ...col, entryCount: items.length });
+      entriesPreview.push(...items);
+    } else if (visibleSlugs.includes(col.slug)) {
+      if (previewBudget >= 1 && gate.canAfford(1)) {
+        const { items } = await listCollectionItems(gate, col.slug, 12);
+        previewBudget -= 1;
+        entriesByCollection.set(col.slug, items);
+        enrichedCollections.push({ ...col, entryCount: items.length });
+        entriesPreview.push(...items);
+      } else {
+        pendingCollectionSlugs.push(col.slug);
+        enrichedCollections.push(col);
+      }
+    } else {
+      enrichedCollections.push(col);
+    }
+  }
 
   let activeConversationId = preferredConversationId;
   if (boundEntry && !activeConversationId) {
@@ -1844,6 +2158,11 @@ export async function buildWorkspaceSnapshot(
     Boolean(connection?.allowGatewayExecApprovals) &&
     gatewayBridge.grantedScopes.includes("operator.approvals");
 
+  const hasContinuation =
+    pendingCollectionSlugs.length > 0 ||
+    legacyMigrationPending ||
+    Boolean(preloaded?.deferredQueryCollections && preloaded.deferredQueryCollections.length > 0);
+
   return {
     ok: true,
     currentUserId,
@@ -1883,6 +2202,18 @@ export async function buildWorkspaceSnapshot(
     playgroundMode,
     playgroundLocked,
     streamEndpoint: "/_emdash/api/openclaw/stream",
+    ...(hasContinuation
+      ? {
+          snapshotContinuation: {
+            ...(pendingCollectionSlugs.length > 0 ? { pendingCollectionSlugs } : {}),
+            ...(preloaded?.deferredQueryCollections &&
+            preloaded.deferredQueryCollections.length > 0
+              ? { deferredQueryCollections: preloaded.deferredQueryCollections }
+              : {}),
+            ...(legacyMigrationPending ? { legacyMigrationPending: true } : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -1892,7 +2223,7 @@ export async function buildWorkspaceSnapshot(
  * interrupted network responses (`outcome_unknown`) reconcile deterministically.
  */
 async function verifyFieldsOnStoredEntry(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   proposal: RevisionProposal,
 ): Promise<{ checked: boolean; matches: boolean }> {
   const fieldEntries = Object.entries(proposal.proposedFields ?? {}).filter(
@@ -1901,9 +2232,9 @@ async function verifyFieldsOnStoredEntry(
   if (fieldEntries.length === 0 || proposal.entryId === "current") {
     return { checked: true, matches: false };
   }
-  const ext = ctx as unknown as ExtendedPluginContext;
+  const ext = gate.ctx as unknown as ExtendedPluginContext;
   const { item, raw, hasContentGet } = await getSingleContentItem(
-    ctx,
+    gate,
     proposal.collection,
     proposal.entryId,
     proposal.locale,
@@ -1950,11 +2281,11 @@ function resolveThreadAudience(
 }
 
 async function doesStoredEntryMatchProposalBase(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   proposal: RevisionProposal,
 ): Promise<{ checked: boolean; matches: boolean; item: CatalogEntrySummary | null }> {
   const { item, hasContentGet } = await getSingleContentItem(
-    ctx,
+    gate,
     proposal.collection,
     proposal.entryId,
     proposal.locale,
@@ -2096,17 +2427,17 @@ function isPairedRecordVisibleToViewer(
 }
 
 async function enqueuePairedAgentTurn(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   record: PairedAgentTurnRecord,
 ): Promise<{ queued: boolean; error?: string }> {
-  if (!ctx.kv) {
+  if (!gate.ctx.kv) {
     return {
       queued: false,
       error: "Plugin KV storage is unavailable to queue paired-agent turns.",
     };
   }
   return withOpenClawStorageLock("paired_turns", async () => {
-    const existing = normalizePairedAgentTurns(await ctx.kv!.get("paired_agent_turns_v1"));
+    const existing = normalizePairedAgentTurns(await gate.ctx.kv!.get("paired_agent_turns_v1"));
     const activeCount = existing.filter(
       r => r.status === "running" || r.status === "steered",
     ).length;
@@ -2117,21 +2448,21 @@ async function enqueuePairedAgentTurn(
       };
     }
     const updated = prunePairedAgentTurns([...existing, record]);
-    await ctx.kv!.set("paired_agent_turns_v1", updated);
+    await gate.ctx.kv!.set("paired_agent_turns_v1", updated);
     return { queued: true };
   });
 }
 
 export async function steerPairedAgentTurn(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   conversationId: string | undefined,
   steerPrompt: string,
   viewerUserId?: string,
 ): Promise<PairedAgentTurnRecord | null> {
-  if (!ctx.kv) return null;
+  if (!gate.ctx.kv) return null;
   return withOpenClawStorageLock("paired_turns", async () => {
-    const threads = viewerUserId ? await loadThreads(ctx) : [];
-    const existing = normalizePairedAgentTurns(await ctx.kv!.get("paired_agent_turns_v1"));
+    const threads = viewerUserId ? await loadThreads(gate) : [];
+    const existing = normalizePairedAgentTurns(await gate.ctx.kv!.get("paired_agent_turns_v1"));
     const targetIdx = existing.findIndex(
       r =>
         (r.status === "running" || r.status === "steered") &&
@@ -2147,20 +2478,20 @@ export async function steerPairedAgentTurn(
       lastUpdate: `Queued mid-task steer: "${steerPrompt}"`,
     };
     const updated = existing.map((r, i) => (i === targetIdx ? steered : r));
-    await ctx.kv!.set("paired_agent_turns_v1", updated);
+    await gate.ctx.kv!.set("paired_agent_turns_v1", updated);
     return steered;
   });
 }
 
 export async function stopPairedAgentTurns(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   conversationId: string,
   viewerUserId?: string,
 ): Promise<string[]> {
-  if (!ctx.kv || !conversationId) return [];
+  if (!gate.ctx.kv || !conversationId) return [];
   return withOpenClawStorageLock("paired_turns", async () => {
-    const threads = viewerUserId ? await loadThreads(ctx) : [];
-    const existing = normalizePairedAgentTurns(await ctx.kv!.get("paired_agent_turns_v1"));
+    const threads = viewerUserId ? await loadThreads(gate) : [];
+    const existing = normalizePairedAgentTurns(await gate.ctx.kv!.get("paired_agent_turns_v1"));
     const stoppedIds = new Set<string>();
     const updated = prunePairedAgentTurns(
       existing.map(r => {
@@ -2181,19 +2512,19 @@ export async function stopPairedAgentTurns(
       }),
     );
     if (stoppedIds.size > 0) {
-      await ctx.kv!.set("paired_agent_turns_v1", updated);
+      await gate.ctx.kv!.set("paired_agent_turns_v1", updated);
     }
     return [...stoppedIds];
   });
 }
 
 export async function cancelAllPairedAgentTurns(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   reasonMessage: string,
 ): Promise<void> {
-  const activeRecords = ctx.kv
+  const activeRecords = gate.ctx.kv
     ? await withOpenClawStorageLock("paired_turns", async () => {
-        const existing = normalizePairedAgentTurns(await ctx.kv!.get("paired_agent_turns_v1"));
+        const existing = normalizePairedAgentTurns(await gate.ctx.kv!.get("paired_agent_turns_v1"));
         const cancelled: PairedAgentTurnRecord[] = [];
         const updated = prunePairedAgentTurns(
           existing.map(r => {
@@ -2210,9 +2541,9 @@ export async function cancelAllPairedAgentTurns(
           }),
         );
         if (cancelled.length > 0) {
-          await ctx.kv!.set("paired_agent_turns_v1", updated);
+          await gate.ctx.kv!.set("paired_agent_turns_v1", updated);
         }
-        await ctx.kv!.delete("active_turn");
+        await gate.ctx.kv!.delete("active_turn");
         return cancelled;
       })
     : [];
@@ -2221,7 +2552,7 @@ export async function cancelAllPairedAgentTurns(
   const affectedConvIds = [...new Set(activeRecords.map(r => r.conversationId))];
   const cancelledMsgIds = new Set(activeRecords.map(r => r.assistantMessageId));
 
-  const updatedThreads = await mutateThreads(ctx, affectedConvIds, current => {
+  const updatedThreads = await mutateThreads(gate, affectedConvIds, current => {
     const next = current.map(t => {
       if (!affectedConvIds.includes(t.conversationId)) return t;
       const messages = t.messages.map(m =>
@@ -2254,12 +2585,12 @@ export async function cancelAllPairedAgentTurns(
 }
 
 export async function pollPairedAgentTurn(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   viewerUserId?: string,
 ): Promise<PolledPairedAgentTurn | null> {
-  if (!ctx.kv) return null;
-  const threads = viewerUserId ? await loadThreads(ctx) : [];
-  const records = normalizePairedAgentTurns(await ctx.kv.get("paired_agent_turns_v1"));
+  if (!gate.ctx.kv) return null;
+  const threads = viewerUserId ? await loadThreads(gate) : [];
+  const records = normalizePairedAgentTurns(await gate.ctx.kv.get("paired_agent_turns_v1"));
   const active = records.find(
     r =>
       (r.status === "running" || r.status === "steered") &&
@@ -2268,7 +2599,7 @@ export async function pollPairedAgentTurn(
   if (active) {
     return projectPolledTurn(active);
   }
-  const legacyRaw = await ctx.kv.get("active_turn");
+  const legacyRaw = await gate.ctx.kv.get("active_turn");
   if (legacyRaw && typeof legacyRaw === "object") {
     const legacy = legacyRaw as Partial<PolledPairedAgentTurn>;
     if (typeof legacy.turnId === "string" && typeof legacy.prompt === "string") {
@@ -2299,9 +2630,10 @@ export async function pollPairedAgentTurn(
 const MAX_PAIRED_AGENT_REPLY_CHARS = 32_000;
 
 export async function completePairedAgentTurn(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   connection: OpenClawConnection,
   params: { turnId?: unknown; reply?: unknown; requireReply?: boolean },
+  preloadedCollections?: SiteCollectionSummary[],
 ): Promise<Record<string, unknown>> {
   let requestedTurnId: string | undefined;
   if (params.turnId !== undefined && params.turnId !== null) {
@@ -2357,7 +2689,7 @@ export async function completePairedAgentTurn(
     reply = normalized;
   }
 
-  if (!ctx.kv) {
+  if (!gate.ctx.kv) {
     return {
       ok: false,
       error: "STORAGE_UNAVAILABLE",
@@ -2365,8 +2697,59 @@ export async function completePairedAgentTurn(
     };
   }
 
+  // Inspect proposal fences BEFORE claiming/completing the turn so oversized batches fail
+  // closed without silently dropping proposals or leaving the turn marked completed.
+  const collections = preloadedCollections ?? (await listSiteCollections(gate));
+  const enabledSlugs = collections
+    .filter(c => connection.enabledCollections.includes(c.slug))
+    .map(c => c.slug);
+  const hasProposalFences =
+    connection.authorityMode === "propose_with_approval" && /```emdash-proposal\s/i.test(reply);
+  if (hasProposalFences) {
+    const preParsedFences: Array<{ collection?: string; entryId?: string }> = [];
+    const preProbe = /```emdash-proposal\s*([\s\S]*?)```/gi;
+    let m: RegExpExecArray | null;
+    while ((m = preProbe.exec(reply)) !== null) {
+      try {
+        const parsed = JSON.parse((m[1] ?? "").trim()) as {
+          collection?: string;
+          entryId?: string;
+        };
+        if (parsed && typeof parsed === "object") {
+          preParsedFences.push(parsed);
+        }
+      } catch {
+        // Malformed fence ignored
+      }
+    }
+    const distinctLookups = new Set<string>();
+    for (const f of preParsedFences) {
+      if (
+        typeof f.collection === "string" &&
+        enabledSlugs.includes(f.collection) &&
+        typeof f.entryId === "string" &&
+        f.entryId
+      ) {
+        distinctLookups.add(`${f.collection}:${f.entryId}`);
+      }
+    }
+    // Budget check before mutating turn state: reserve claim (2) + saveProposals (2) +
+    // mutateThreads with protection (5) + rollback (4) = 13 calls worst-case.
+    const worstCaseCompleteTail = 13;
+    const availableForProbes = Math.max(0, gate.safeRemaining(BRIDGE_BUDGET_SAFE_CEILING) - worstCaseCompleteTail);
+    if (distinctLookups.size * 2 > availableForProbes) {
+      return {
+        ok: false,
+        error: "PROPOSAL_BATCH_EXCEEDS_BUDGET",
+        maxProposalsPerTurn: Math.floor(availableForProbes / 2),
+        requestedCount: distinctLookups.size,
+        message: `Reply contains ${distinctLookups.size} emdash-proposal targets, which exceeds the per-invocation bridge budget (${Math.floor(availableForProbes / 2)} max). Split proposals across emdash_submit_proposal or shorter batches and retry complete_turn.`,
+      };
+    }
+  }
+
   const claimResult = await withOpenClawStorageLock("paired_turns", async () => {
-    const existing = normalizePairedAgentTurns(await ctx.kv!.get("paired_agent_turns_v1"));
+    const existing = normalizePairedAgentTurns(await gate.ctx.kv!.get("paired_agent_turns_v1"));
     const idx = requestedTurnId
       ? existing.findIndex(r => r.turnId === requestedTurnId)
       : existing.findIndex(r => r.status === "running" || r.status === "steered");
@@ -2388,11 +2771,11 @@ export async function completePairedAgentTurn(
       const updated = prunePairedAgentTurns(
         existing.map((r, i) => (i === idx ? completedRecord : r)),
       );
-      await ctx.kv!.set("paired_agent_turns_v1", updated);
+      await gate.ctx.kv!.set("paired_agent_turns_v1", updated);
       return { kind: "native" as const, matched: target };
     }
 
-    const legacyRaw = await ctx.kv!.get("active_turn");
+    const legacyRaw = await gate.ctx.kv!.get("active_turn");
     const legacy =
       legacyRaw && typeof legacyRaw === "object"
         ? (legacyRaw as Partial<PolledPairedAgentTurn>)
@@ -2408,7 +2791,7 @@ export async function completePairedAgentTurn(
       if (legacy.status === "completed") {
         return { kind: "error" as const, code: "TURN_ALREADY_COMPLETED", message: "The active turn was already completed." };
       }
-      await ctx.kv!.set("active_turn", {
+      await gate.ctx.kv!.set("active_turn", {
         turnId: legacy.turnId,
         prompt: legacy.prompt ?? "",
         status: "completed",
@@ -2450,18 +2833,21 @@ export async function completePairedAgentTurn(
   }
 
   const matched = claimResult.matched;
-  const collections = await listSiteCollections(ctx);
-  const enabledSlugs = collections
-    .filter(c => connection.enabledCollections.includes(c.slug))
-    .map(c => c.slug);
 
   let cleanedReply = reply;
   const createdProposals: RevisionProposal[] = [];
 
-  if (connection.authorityMode === "propose_with_approval" && /```emdash-proposal\s/i.test(reply)) {
+  // Reserve worst-case completion tail: saveProposals (2) + mutateThreads with eviction protection (5) + rollback (4) = 11 calls.
+  const completionTail = gate.tryReserve(
+    hasProposalFences ? 11 : 7,
+    "paired_complete_tail",
+  );
+
+  if (hasProposalFences) {
     const candidateEntries: CatalogEntrySummary[] = [...(matched.gatheredSnapshot ?? [])].filter(
       e => enabledSlugs.includes(e.collection),
     );
+    const freshlyProbedKeys = new Set<string>();
     const fenceProbe = /```emdash-proposal\s*([\s\S]*?)```/gi;
     let probeMatch: RegExpExecArray | null;
     while ((probeMatch = fenceProbe.exec(reply)) !== null) {
@@ -2479,8 +2865,14 @@ export async function completePairedAgentTurn(
             e => e.collection === parsed.collection && e.id === parsed.entryId,
           )
         ) {
-          const { item } = await getSingleContentItem(ctx, parsed.collection, parsed.entryId);
-          if (item) candidateEntries.push(item);
+          if (gate.safeRemaining(BRIDGE_BUDGET_SAFE_CEILING) < 2 || !gate.canAfford(2)) {
+            break;
+          }
+          const { item } = await getSingleContentItem(gate, parsed.collection, parsed.entryId);
+          if (item) {
+            candidateEntries.push(item);
+            freshlyProbedKeys.add(`${item.collection}:${item.id}`);
+          }
         }
       } catch {
         // Malformed fence ignored here; parseGatewayAgentProposals strips it cleanly.
@@ -2504,10 +2896,19 @@ export async function completePairedAgentTurn(
       }
     }
     for (let i = 0; i < createdProposals.length; i++) {
-      const check = await doesStoredEntryMatchProposalBase(ctx, createdProposals[i]!);
+      const prop = createdProposals[i]!;
+      const key = `${prop.collection}:${prop.entryId}`;
+      if (freshlyProbedKeys.has(key)) {
+        // Already fetched fresh in this invocation; baseRev matches stored entry.
+        continue;
+      }
+      if (gate.safeRemaining(BRIDGE_BUDGET_SAFE_CEILING) < 2 || !gate.canAfford(2)) {
+        break;
+      }
+      const check = await doesStoredEntryMatchProposalBase(gate, prop);
       if (check.checked && !check.matches) {
         createdProposals[i] = {
-          ...createdProposals[i]!,
+          ...prop,
           status: "conflict",
           conflictRev: check.item?._rev,
           errorMessage:
@@ -2518,140 +2919,147 @@ export async function completePairedAgentTurn(
     }
   }
 
-  if (createdProposals.length > 0) {
-    await loadRevisionProposals(ctx);
-    await withOpenClawStorageLock("proposals", async () => {
-      const fresh = ctx.kv
-        ? normalizeV2Proposals(await ctx.kv.get("revision_proposals_v2"))
-        : [];
-      await saveRevisionProposals(ctx, [...createdProposals, ...fresh]);
-    });
-  }
+  const finishCompleteTurn = async (tailGate: BridgeBudgetGate) => {
+    if (createdProposals.length > 0) {
+      await withOpenClawStorageLock("proposals", async () => {
+        const fresh = tailGate.ctx.kv
+          ? normalizeV2Proposals(await tailGate.ctx.kv.get("revision_proposals_v2"))
+          : [];
+        await saveRevisionProposals(tailGate, [...createdProposals, ...fresh]);
+      });
+    }
 
-  const proposalIds = createdProposals.map(p => p.proposalId);
-  const threadOutcome = await mutateThreads(ctx, [matched.conversationId], current => {
-    const targetThread = current.find(t => t.conversationId === matched.conversationId);
-    const placeholder = targetThread?.messages.find(
-      m => m.messageId === matched.assistantMessageId,
-    );
-    if (!targetThread || !placeholder || placeholder.status === "stopped") {
-      return {
-        threads: current,
-        result: {
-          applied: false,
-          code: placeholder?.status === "stopped" ? "TURN_ALREADY_STOPPED" : "TURN_NOT_FOUND",
+    const proposalIds = createdProposals.map(p => p.proposalId);
+    const threadOutcome = await mutateThreads(tailGate, [matched.conversationId], current => {
+      const targetThread = current.find(t => t.conversationId === matched.conversationId);
+      const placeholder = targetThread?.messages.find(
+        m => m.messageId === matched.assistantMessageId,
+      );
+      if (!targetThread || !placeholder || placeholder.status === "stopped") {
+        return {
           threads: current,
+          result: {
+            applied: false,
+            code: placeholder?.status === "stopped" ? "TURN_ALREADY_STOPPED" : "TURN_NOT_FOUND",
+            threads: current,
+          },
+        };
+      }
+
+      const completedMsg: ChatTurnMessage = {
+        ...placeholder,
+        runId: matched.turnId,
+        content: cleanedReply,
+        status: "completed",
+        ...(proposalIds.length > 0 ? { proposalIds } : {}),
+      };
+      const nextMessages = targetThread.messages.map(m =>
+        m.messageId === matched.assistantMessageId ? completedMsg : m,
+      );
+      const nextStreaming = nextMessages.find(m => m.status === "streaming");
+      const stillStreaming = Boolean(nextStreaming);
+      const updatedThreadBase: ConversationThread = {
+        ...targetThread,
+        sessionKey: matched.sessionKey,
+        lastTurnSessionKey: matched.sessionKey,
+        status: stillStreaming ? "running" : "idle",
+        activeRunId: stillStreaming ? nextStreaming?.runId : undefined,
+        runPhase: stillStreaming ? "awaiting_paired_agent" : undefined,
+        updatedAt: new Date().toISOString(),
+        messages: nextMessages,
+      };
+      const updatedThread = stillStreaming
+        ? updatedThreadBase
+        : bindThreadToAgentSession(updatedThreadBase, connection.agentId);
+      const next = current.map(t =>
+        t.conversationId === matched.conversationId ? updatedThread : t,
+      );
+      return {
+        threads: next,
+        result: {
+          applied: true,
+          code: "OK",
+          threads: next,
         },
+      };
+    });
+
+    if (!threadOutcome.applied) {
+      if (createdProposals.length > 0 && tailGate.canAfford(2)) {
+        const rollbackIds = new Set(proposalIds);
+        await withOpenClawStorageLock("proposals", async () => {
+          const fresh = tailGate.ctx.kv
+            ? normalizeV2Proposals(await tailGate.ctx.kv.get("revision_proposals_v2"))
+            : [];
+          await saveRevisionProposals(
+            tailGate,
+            fresh.filter(p => !rollbackIds.has(p.proposalId)),
+          );
+        });
+      }
+      if (tailGate.canAfford(2)) {
+        await withOpenClawStorageLock("paired_turns", async () => {
+          const existing = normalizePairedAgentTurns(await tailGate.ctx.kv!.get("paired_agent_turns_v1"));
+          const updated = existing.map(r =>
+            r.turnId === matched.turnId ? { ...r, status: "stopped" as const } : r,
+          );
+          await tailGate.ctx.kv!.set("paired_agent_turns_v1", updated);
+        });
+      }
+      return {
+        ok: false,
+        error: threadOutcome.code,
+        message: "The originating conversation turn is no longer active.",
       };
     }
 
-    const completedMsg: ChatTurnMessage = {
-      ...placeholder,
-      runId: matched.turnId,
-      content: cleanedReply,
-      status: "completed",
-      ...(proposalIds.length > 0 ? { proposalIds } : {}),
-    };
-    const nextMessages = targetThread.messages.map(m =>
-      m.messageId === matched.assistantMessageId ? completedMsg : m,
+    const finalAudience = resolveThreadAudience(
+      threadOutcome.threads,
+      matched.conversationId,
+      matched.ownerUserId ?? "u1",
     );
-    const nextStreaming = nextMessages.find(m => m.status === "streaming");
-    const stillStreaming = Boolean(nextStreaming);
-    const updatedThreadBase: ConversationThread = {
-      ...targetThread,
-      sessionKey: matched.sessionKey,
-      lastTurnSessionKey: matched.sessionKey,
-      status: stillStreaming ? "running" : "idle",
-      activeRunId: stillStreaming ? nextStreaming?.runId : undefined,
-      runPhase: stillStreaming ? "awaiting_paired_agent" : undefined,
-      updatedAt: new Date().toISOString(),
-      messages: nextMessages,
-    };
-    const updatedThread = stillStreaming
-      ? updatedThreadBase
-      : bindThreadToAgentSession(updatedThreadBase, connection.agentId);
-    const next = current.map(t =>
-      t.conversationId === matched.conversationId ? updatedThread : t,
-    );
-    return {
-      threads: next,
-      result: {
-        applied: true,
-        code: "OK",
-        threads: next,
-      },
-    };
-  });
+    const nowIso = new Date().toISOString();
 
-  if (!threadOutcome.applied) {
-    if (createdProposals.length > 0) {
-      const rollbackIds = new Set(proposalIds);
-      await withOpenClawStorageLock("proposals", async () => {
-        const fresh = ctx.kv
-          ? normalizeV2Proposals(await ctx.kv.get("revision_proposals_v2"))
-          : [];
-        await saveRevisionProposals(
-          ctx,
-          fresh.filter(p => !rollbackIds.has(p.proposalId)),
-        );
-      });
-    }
-    await withOpenClawStorageLock("paired_turns", async () => {
-      const existing = normalizePairedAgentTurns(await ctx.kv!.get("paired_agent_turns_v1"));
-      const updated = existing.map(r =>
-        r.turnId === matched.turnId ? { ...r, status: "stopped" as const } : r,
-      );
-      await ctx.kv!.set("paired_agent_turns_v1", updated);
-    });
-    return {
-      ok: false,
-      error: threadOutcome.code,
-      message: "The originating conversation turn is no longer active.",
-    };
-  }
-
-  const finalAudience = resolveThreadAudience(
-    threadOutcome.threads,
-    matched.conversationId,
-    matched.ownerUserId ?? "u1",
-  );
-  const nowIso = new Date().toISOString();
-
-  publishOpenClawEvent({
-    type: "assistant_delta",
-    conversationId: matched.conversationId,
-    messageId: matched.assistantMessageId,
-    delta: cleanedReply,
-    content: cleanedReply,
-    timestamp: nowIso,
-    ...finalAudience,
-  });
-
-  for (const proposal of createdProposals) {
     publishOpenClawEvent({
-      type: "proposal_updated",
-      proposal,
+      type: "assistant_delta",
+      conversationId: matched.conversationId,
+      messageId: matched.assistantMessageId,
+      delta: cleanedReply,
+      content: cleanedReply,
       timestamp: nowIso,
       ...finalAudience,
     });
-  }
 
-  publishOpenClawEvent({
-    type: "workspace_sync",
-    conversationId: matched.conversationId,
-    reason: "turn_completed",
-    timestamp: nowIso,
-    ...finalAudience,
-  });
+    for (const proposal of createdProposals) {
+      publishOpenClawEvent({
+        type: "proposal_updated",
+        proposal,
+        timestamp: nowIso,
+        ...finalAudience,
+      });
+    }
 
-  return {
-    ok: true,
-    status: "completed",
-    turnId: matched.turnId,
-    conversationId: matched.conversationId,
-    proposalIds,
-    reply: cleanedReply,
+    publishOpenClawEvent({
+      type: "workspace_sync",
+      conversationId: matched.conversationId,
+      reason: "turn_completed",
+      timestamp: nowIso,
+      ...finalAudience,
+    });
+
+    return {
+      ok: true,
+      status: "completed",
+      turnId: matched.turnId,
+      conversationId: matched.conversationId,
+      proposalIds,
+      reply: cleanedReply,
+    };
   };
+
+  return completionTail
+    ? await completionTail.use(tail => finishCompleteTurn(tail.asGate()))
+    : await finishCompleteTurn(gate);
 }
 
 export async function openclawChatRoute(
@@ -2659,12 +3067,31 @@ export async function openclawChatRoute(
   ctx: PluginContext,
 ): Promise<Record<string, unknown>> {
   const audienceScope = await resolveAudienceScope(route);
-  return runWithOpenClawAudienceScope(audienceScope, () => handleOpenclawChatRoute(route, ctx));
+  const extraEnv = extractRouteRuntimeEnv(route) ?? extractRouteRuntimeEnv(ctx);
+  const siteOrigin = resolveRequestOrigin(
+    route,
+    (ctx as unknown as { site?: { url?: string } } | undefined)?.site?.url,
+  );
+  const siteName =
+    (ctx as unknown as { site?: { name?: string } } | undefined)?.site?.name ?? "EmDash Store";
+  const gate = createBridgeBudgetGate(ctx, { label: "route:chat" });
+  return runWithOpenClawAudienceScope(audienceScope, async () => {
+    try {
+      return await handleOpenclawChatRoute(gate, route, { extraEnv, siteOrigin, siteName });
+    } finally {
+      gate.assertWithinBudget();
+    }
+  });
 }
 
 async function handleOpenclawChatRoute(
+  gate: BridgeBudgetGate,
   route: SandboxedRouteContext,
-  ctx: PluginContext,
+  routeMeta: {
+    extraEnv?: Record<string, unknown>;
+    siteOrigin: string;
+    siteName: string;
+  },
 ): Promise<Record<string, unknown>> {
   const role = route.user?.role ?? 0;
   const currentUserId = route.user?.id || "anonymous";
@@ -2699,16 +3126,18 @@ async function handleOpenclawChatRoute(
       : undefined;
 
   const preferredConversationId = cleanInputText(input.conversationId, 120);
-  const extraEnv = extractRouteRuntimeEnv(route) ?? extractRouteRuntimeEnv(ctx);
+  const { extraEnv, siteOrigin, siteName } = routeMeta;
+  const basePreloaded: WorkspaceSnapshotPreloaded = { extraEnv, siteOrigin, siteName };
   const visitorHash = await resolvePlaygroundVisitorHash(route);
   const playgroundLocked = isPlaygroundLocked(extraEnv);
 
   if (action === "get_workspace") {
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      basePreloaded,
     )) as unknown as Record<string, unknown>;
   }
 
@@ -2730,19 +3159,20 @@ async function handleOpenclawChatRoute(
   }
 
   if (action === "rotate_pairing_code" && role >= ADMIN) {
-    await rotateSitePairingCode(ctx);
+    const pairingCode = await rotateSitePairingCode(gate);
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      { ...basePreloaded, pairingCode },
     )) as unknown as Record<string, unknown>;
   }
 
   if ((action === "configure_connection" || action === "save_settings") && role >= ADMIN) {
-    const existingState = await readConnectionSettingsState(ctx, extraEnv);
+    const existingState = await readConnectionSettingsState(gate, extraEnv);
     const existing = existingState.connection;
-    const collections = await listSiteCollections(ctx);
+    const collections = await listSiteCollections(gate);
     const bridge = getHostGatewayBridge();
 
     const explicitGatewayUrl = cleanInputText(input.gatewayUrl, 400);
@@ -2867,15 +3297,15 @@ async function handleOpenclawChatRoute(
       ...(pairedAgentPoll ? { pairedAgentPoll: true } : {}),
       enabledCollections,
     };
-    await persistConnectionSettings(ctx, updated);
+    await persistConnectionSettings(gate, updated);
     if (existing?.pairedAgentPoll && !pairedAgentPoll) {
       await cancelAllPairedAgentTurns(
-        ctx,
+        gate,
         "Gateway connection updated; pending paired-agent turn was cancelled.",
       );
     }
 
-    await mutateThreads(ctx, [], current => {
+    const updatedThreads = await mutateThreads(gate, [], current => {
       let changed = false;
       const next = current.map(t => {
         if (t.status === "running") return t;
@@ -2889,12 +3319,12 @@ async function handleOpenclawChatRoute(
         });
         return rebound;
       });
-      return { threads: changed ? next : current, result: undefined };
+      return { threads: changed ? next : current, result: changed ? next : current, skipSave: !changed };
     });
 
     if (bridge && classifyTransportMode(gatewayUrl) === "gateway-ws") {
       await bridge.connect(updated, patch =>
-        persistIssuedDeviceCredentials(ctx, updated.gatewayUrl, patch),
+        persistIssuedDeviceCredentials(gate, updated.gatewayUrl, patch, extraEnv),
       );
     } else if (bridge) {
       await bridge.disconnect();
@@ -2908,27 +3338,29 @@ async function handleOpenclawChatRoute(
       visibility: "shared",
     });
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      { ...basePreloaded, collections, threads: updatedThreads },
     )) as unknown as Record<string, unknown>;
   }
 
   if (action === "probe_gateway" && role >= ADMIN) {
-    const connState = await readConnectionSettingsState(ctx, extraEnv);
+    const connState = await readConnectionSettingsState(gate, extraEnv);
     const connection = connState.connection;
     const bridge = getHostGatewayBridge();
     if (connection && bridge && classifyTransportMode(connection.gatewayUrl) === "gateway-ws") {
       await bridge.connect(connection, patch =>
-        persistIssuedDeviceCredentials(ctx, connection.gatewayUrl, patch),
+        persistIssuedDeviceCredentials(gate, connection.gatewayUrl, patch, extraEnv),
       );
     }
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      basePreloaded,
     )) as unknown as Record<string, unknown>;
   }
 
@@ -2936,42 +3368,46 @@ async function handleOpenclawChatRoute(
     const bridge = getHostGatewayBridge();
     if (bridge) await bridge.disconnect();
     await cancelAllPairedAgentTurns(
-      ctx,
+      gate,
       "OpenClaw connection disconnected before paired agent completed the turn.",
     );
-    await ctx.settings.delete("connection");
-    await rotateSitePairingCode(ctx);
+    await gate.ctx.settings.delete("connection");
+    const pairingCode = await rotateSitePairingCode(gate);
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      { ...basePreloaded, pairingCode },
     )) as unknown as Record<string, unknown>;
   }
 
   if (action === "toggle_automation" && role >= ADMIN) {
     const automationId = cleanInputText(input.automationId, 80);
-    const collections = await listSiteCollections(ctx);
-    await withOpenClawStorageLock("automations", async () => {
-      const automations = await loadAutomations(ctx, collections);
+    const collections = await listSiteCollections(gate);
+    const updatedAutomations = await withOpenClawStorageLock("automations", async () => {
+      const automations = await loadAutomations(gate, collections);
       const next = automations.map(rule =>
         rule.automationId === automationId ? { ...rule, enabled: !rule.enabled } : rule,
       );
-      if (ctx.kv) {
-        await ctx.kv.set("openclaw_automations_v1", next);
+      if (gate.ctx.kv) {
+        await gate.ctx.kv.set("openclaw_automations_v1", next);
       }
+      return next;
     });
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      { ...basePreloaded, collections, automations: updatedAutomations },
     )) as unknown as Record<string, unknown>;
   }
 
   if (action === "create_thread") {
-    const connection = await readConnectionSettings(ctx, extraEnv);
-    const collections = await listSiteCollections(ctx);
+    const connState = await readConnectionSettingsState(gate, extraEnv);
+    const connection = connState.connection;
+    const collections = await listSiteCollections(gate);
     const title = cleanInputText(input.title, 120) ?? "New Store Conversation";
     const visibility = input.visibility === "shared" ? "shared" : "personal";
     const scopeGroup =
@@ -2995,30 +3431,35 @@ async function handleOpenclawChatRoute(
       updatedAt: now,
       messages: [],
     };
-    await mutateThreads(ctx, [convId], current => ({
-      threads: [newThread, ...current],
-      result: undefined,
-    }));
+    const updatedThreads = await mutateThreads(gate, [convId], current => {
+      const next = [newThread, ...current];
+      return { threads: next, result: next };
+    });
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       newThread.conversationId,
       boundEntry,
+      { ...basePreloaded, connState, collections, threads: updatedThreads },
     )) as unknown as Record<string, unknown>;
   }
 
   if (action === "toggle_thread_visibility") {
     const targetId = preferredConversationId;
+    let updatedThreads: ConversationThread[] | undefined;
+    let preloadedConnState: ConnectionSettingsReadState | undefined;
     if (targetId) {
-      const connection = await readConnectionSettings(ctx, extraEnv);
+      const connState = await readConnectionSettingsState(gate, extraEnv);
+      preloadedConnState = connState;
+      const connection = connState.connection;
       const bridge = getHostGatewayBridge();
-      const forbidden = await mutateThreads(ctx, [targetId], current => {
+      const outcome = await mutateThreads(gate, [targetId], current => {
         const existing = current.find(t => t.conversationId === targetId);
         if (!existing || !isThreadVisibleToUser(existing, currentUserId)) {
-          return { threads: current, result: true };
+          return { threads: current, result: { forbidden: true, threads: current }, skipSave: true };
         }
         if (existing.ownerUserId && existing.ownerUserId !== currentUserId && role < ADMIN) {
-          return { threads: current, result: true };
+          return { threads: current, result: { forbidden: true, threads: current }, skipSave: true };
         }
         const next = current.map(t => {
           if (t.conversationId !== targetId) return t;
@@ -3044,140 +3485,184 @@ async function handleOpenclawChatRoute(
           bridge?.updateSessionAudience(rebound.sessionKey!, audience);
           return { ...rebound, visibility: nextVis, updatedAt: new Date().toISOString() };
         });
-        return { threads: next, result: false };
+        return { threads: next, result: { forbidden: false, threads: next } };
       });
-      if (forbidden) {
+      if (outcome.forbidden) {
         return {
           ok: false,
           error: "FORBIDDEN",
           message: "Only the conversation owner or an Administrator can change thread visibility.",
         };
       }
+      updatedThreads = outcome.threads;
     }
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      {
+        ...basePreloaded,
+        ...(preloadedConnState ? { connState: preloadedConnState } : {}),
+        ...(updatedThreads ? { threads: updatedThreads } : {}),
+      },
     )) as unknown as Record<string, unknown>;
   }
 
   if (action === "stamp_proposal_rev" || action === "rebase_proposal") {
     const proposalId = cleanInputText(input.proposalId, 120);
     const baseRev = cleanInputText(input.baseRev, 240);
+    let preloadedThreads: ConversationThread[] | undefined;
+    let preloadedProposals: RevisionProposal[] | undefined;
+    let legacyMigrationPending = false;
     if (proposalId && baseRev) {
-      await loadRevisionProposals(ctx);
-      const threads = await loadThreads(ctx);
-      const outcome = await withOpenClawStorageLock("proposals", async () => {
-        const proposals = ctx.kv
-          ? normalizeV2Proposals(await ctx.kv.get("revision_proposals_v2"))
-          : [];
-        const target = proposals.find(p => p.proposalId === proposalId);
-        if (!target) return { error: null as Record<string, unknown> | null };
-        const owningThread = threads.find(t => t.conversationId === target.conversationId);
-        if (owningThread && !isThreadVisibleToUser(owningThread, currentUserId)) {
-          return {
-            error: {
-              ok: false,
-              error: "FORBIDDEN",
-              message: "Conversation access denied.",
-            },
-          };
-        }
-        const now = new Date().toISOString();
-        let updatedProposal: RevisionProposal | undefined;
-
-        if (action === "rebase_proposal") {
-          if (
-            target.status !== "pending" &&
-            target.status !== "conflict" &&
-            target.status !== "failed"
-          ) {
+      const adminPairingReserve = role >= ADMIN && !playgroundLocked ? 4 : 0;
+      const actionTail = gate.tryReserve(adminPairingReserve + 9, "proposal_stamp_tail");
+      if (!actionTail) {
+        return {
+          ok: false,
+          error: "BRIDGE_BUDGET_DEFERRED",
+          deferred: true,
+          message: "Insufficient sandbox bridge budget for proposal action; retry in a fresh request.",
+        };
+      }
+      const preRes = await loadRevisionProposalsWithMeta(gate);
+      preloadedProposals = preRes.proposals;
+      legacyMigrationPending = preRes.legacyMigrationPending;
+      return await actionTail.use(async tail => {
+        const tailGate = tail.asGate();
+        const threads = await loadThreads(tailGate);
+        preloadedThreads = threads;
+        const outcome = await withOpenClawStorageLock("proposals", async () => {
+          const proposals = tailGate.ctx.kv
+            ? normalizeV2Proposals(await tailGate.ctx.kv.get("revision_proposals_v2"))
+            : [];
+          const target = proposals.find(p => p.proposalId === proposalId);
+          if (!target) return { error: null as Record<string, unknown> | null, savedProposals: proposals };
+          const owningThread = threads.find(t => t.conversationId === target.conversationId);
+          if (owningThread && !isThreadVisibleToUser(owningThread, currentUserId)) {
             return {
               error: {
                 ok: false,
-                error: "PROPOSAL_NOT_PENDING",
-                message: `Proposal cannot be rebased because its status is "${target.status}".`,
+                error: "FORBIDDEN",
+                message: "Conversation access denied.",
               },
+              savedProposals: proposals,
             };
           }
-          const { item } = await getSingleContentItem(
-            ctx,
-            target.collection,
-            target.entryId,
-            target.locale,
-          );
-          const refreshedDiffs: ContentFieldDiff[] = item
-            ? target.diffs.map(d => {
-                const rawVal = item.fields[d.field];
-                const beforeVal =
-                  typeof rawVal === "string"
-                    ? rawVal
-                    : d.field === "title" || d.field === "name"
-                      ? item.title
-                      : "";
-                return {
-                  ...d,
-                  before: beforeVal || "(empty)",
-                  ...countDiffLines(beforeVal, d.after),
-                };
-              })
-            : target.diffs;
-          const next = proposals.map(p => {
-            if (p.proposalId !== proposalId) return p;
-            updatedProposal = {
-              ...p,
-              baseRev,
-              diffs: refreshedDiffs,
-              status: "pending",
-              conflictRev: undefined,
-              errorMessage: undefined,
-              updatedAt: now,
-            };
-            return updatedProposal;
-          });
-          await saveRevisionProposals(ctx, next);
-        } else if (
-          target.status === "pending" &&
-          (target.baseRev === "pending-browser-rev" || target.baseRev.startsWith("v"))
-        ) {
-          const baseCheck = await doesStoredEntryMatchProposalBase(ctx, target);
-          const next = proposals.map(p => {
-            if (p.proposalId !== proposalId) return p;
-            if (baseCheck.checked && !baseCheck.matches) {
+          const now = new Date().toISOString();
+          let updatedProposal: RevisionProposal | undefined;
+          let savedProposals = proposals;
+
+          if (action === "rebase_proposal") {
+            if (
+              target.status !== "pending" &&
+              target.status !== "conflict" &&
+              target.status !== "failed"
+            ) {
+              return {
+                error: {
+                  ok: false,
+                  error: "PROPOSAL_NOT_PENDING",
+                  message: `Proposal cannot be rebased because its status is "${target.status}".`,
+                },
+                savedProposals: proposals,
+              };
+            }
+            const { item } = await getSingleContentItem(
+              tailGate,
+              target.collection,
+              target.entryId,
+              target.locale,
+            );
+            const refreshedDiffs: ContentFieldDiff[] = item
+              ? target.diffs.map(d => {
+                  const rawVal = item.fields[d.field];
+                  const beforeVal =
+                    typeof rawVal === "string"
+                      ? rawVal
+                      : d.field === "title" || d.field === "name"
+                        ? item.title
+                        : "";
+                  return {
+                    ...d,
+                    before: beforeVal || "(empty)",
+                    ...countDiffLines(beforeVal, d.after),
+                  };
+                })
+              : target.diffs;
+            const next = proposals.map(p => {
+              if (p.proposalId !== proposalId) return p;
               updatedProposal = {
                 ...p,
-                status: "conflict",
-                conflictRev: baseRev,
-                errorMessage:
-                  "Entry changed before revision token was bound. Rebase or regenerate before saving.",
+                baseRev,
+                diffs: refreshedDiffs,
+                status: "pending",
+                conflictRev: undefined,
+                errorMessage: undefined,
                 updatedAt: now,
               };
               return updatedProposal;
-            }
-            updatedProposal = { ...p, baseRev, updatedAt: now };
-            return updatedProposal;
-          });
-          await saveRevisionProposals(ctx, next);
-        }
+            });
+            await saveRevisionProposals(tailGate, next);
+            savedProposals = next;
+          } else if (
+            target.status === "pending" &&
+            (target.baseRev === "pending-browser-rev" || target.baseRev.startsWith("v"))
+          ) {
+            const baseCheck = await doesStoredEntryMatchProposalBase(tailGate, target);
+            const next = proposals.map(p => {
+              if (p.proposalId !== proposalId) return p;
+              if (baseCheck.checked && !baseCheck.matches) {
+                updatedProposal = {
+                  ...p,
+                  status: "conflict",
+                  conflictRev: baseRev,
+                  errorMessage:
+                    "Entry changed before revision token was bound. Rebase or regenerate before saving.",
+                  updatedAt: now,
+                };
+                return updatedProposal;
+              }
+              updatedProposal = { ...p, baseRev, updatedAt: now };
+              return updatedProposal;
+            });
+            await saveRevisionProposals(tailGate, next);
+            savedProposals = next;
+          }
 
-        if (updatedProposal) {
-          publishOpenClawEvent({
-            type: "proposal_updated",
-            proposal: updatedProposal,
-            timestamp: now,
-            ...resolveThreadAudience(threads, target.conversationId, currentUserId),
-          });
-        }
-        return { error: null };
+          if (updatedProposal) {
+            publishOpenClawEvent({
+              type: "proposal_updated",
+              proposal: updatedProposal,
+              timestamp: now,
+              ...resolveThreadAudience(threads, target.conversationId, currentUserId),
+            });
+          }
+          return { error: null, savedProposals };
+        });
+        if (outcome.error) return outcome.error;
+        preloadedProposals = outcome.savedProposals;
+        return (await buildWorkspaceSnapshot(
+          tailGate,
+          route,
+          preferredConversationId,
+          boundEntry,
+          {
+            ...basePreloaded,
+            legacyMigrationPending,
+            ...(preloadedThreads ? { threads: preloadedThreads } : {}),
+            ...(preloadedProposals ? { proposals: preloadedProposals } : {}),
+          },
+        )) as unknown as Record<string, unknown>;
       });
-      if (outcome.error) return outcome.error;
     }
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      basePreloaded,
     )) as unknown as Record<string, unknown>;
   }
 
@@ -3194,206 +3679,237 @@ async function handleOpenclawChatRoute(
         ? (input.proposedFields as Record<string, unknown>)
         : undefined;
     if (proposalId && editedFields) {
-      await loadRevisionProposals(ctx);
-      const threads = await loadThreads(ctx);
-      const collections = await listSiteCollections(ctx);
-      const connState = await readConnectionSettingsState(ctx, extraEnv);
-      const outcome = await withOpenClawStorageLock("proposals", async () => {
-        const proposals = ctx.kv
-          ? normalizeV2Proposals(await ctx.kv.get("revision_proposals_v2"))
-          : [];
-        const parent = proposals.find(p => p.proposalId === proposalId);
-        if (!parent) {
-          return {
-            error: {
-              ok: false,
-              error: "PROPOSAL_NOT_FOUND",
-              message: "Proposal no longer exists.",
-            } as Record<string, unknown>,
-          };
-        }
-        const owningThread = threads.find(t => t.conversationId === parent.conversationId);
-        if (owningThread && !isThreadVisibleToUser(owningThread, currentUserId)) {
-          return {
-            error: {
-              ok: false,
-              error: "FORBIDDEN",
-              message: "Conversation access denied.",
-            } as Record<string, unknown>,
-          };
-        }
-        const scopeErr = checkProposalConnectionScope(connState, parent.collection);
-        if (scopeErr) {
-          return { error: scopeErr };
-        }
-        if (parent.status !== "pending" && parent.status !== "failed") {
-          return {
-            error: {
-              ok: false,
-              error: "PROPOSAL_NOT_PENDING",
-              message: `Proposal cannot be revised because its status is "${parent.status}".`,
-            } as Record<string, unknown>,
-          };
-        }
-        const sanitizedPatch: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(editedFields)) {
-          if (!EXCLUDED_DRAFT_ONLY_FIELDS.has(k) && typeof v === "string") {
-            sanitizedPatch[k] = v;
-          }
-        }
-        if (Object.keys(sanitizedPatch).length === 0 || parent.entryId === "current") {
-          return {
-            error: {
-              ok: false,
-              error: "NO_CONCRETE_PATCH",
-              message:
-                "Provide at least one draft-safe field edit on a concrete EmDash entry before revising.",
-            } as Record<string, unknown>,
-          };
-        }
-        const { item: storedEntry } = await getSingleContentItem(
-          ctx,
-          parent.collection,
-          parent.entryId,
-          parent.locale,
-        );
-        if (!canCollectionStageDraft(collections, parent.collection, storedEntry?.status ?? "published")) {
-          return {
-            error: {
-              ok: false,
-              error: "REVISIONS_NOT_SUPPORTED",
-              message: `Collection "${parent.collection}" does not support staging drafts for ${storedEntry?.status ?? "published"} entries — saving would modify live content immediately.`,
-            } as Record<string, unknown>,
-          };
-        }
-        const now = new Date().toISOString();
-        const nextProposalId = csprngId("prop_", 8);
-        const mergedFields = { ...parent.proposedFields, ...sanitizedPatch };
-        const existingDiffFields = new Set(parent.diffs.map(d => d.field));
-        const updatedExistingDiffs = parent.diffs
-          .filter(d => d.field in mergedFields)
-          .map(d =>
-            d.field in sanitizedPatch
-              ? {
-                  ...d,
-                  after: sanitizedPatch[d.field] as string,
-                  ...countDiffLines(
-                    d.before === "(empty)" ? "" : d.before,
-                    sanitizedPatch[d.field] as string,
-                  ),
-                }
-              : d,
-          );
-        const addedDiffs: ContentFieldDiff[] = Object.entries(sanitizedPatch)
-          .filter(([field]) => !existingDiffFields.has(field))
-          .map(([field, val]) => {
-            const rawBefore = storedEntry?.fields[field];
-            const beforeVal =
-              typeof rawBefore === "string"
-                ? rawBefore
-                : field === "title" || field === "name"
-                  ? (storedEntry?.title ?? "")
-                  : "";
-            return {
-              field,
-              label: field,
-              before: beforeVal || "(empty)",
-              after: String(val),
-              ...countDiffLines(beforeVal, String(val)),
-            };
-          });
-        const nextDiffs = [...updatedExistingDiffs, ...addedDiffs];
-        const revised: RevisionProposal = {
-          ...parent,
-          proposalId: nextProposalId,
-          revisionNumber: (parent.revisionNumber ?? 1) + 1,
-          supersedesProposalId: parent.proposalId,
-          baseRev:
-            parent.baseRev === "pending-browser-rev" && storedEntry?._rev
-              ? storedEntry._rev
-              : parent.baseRev,
-          proposedFields: mergedFields,
-          diffs: nextDiffs,
-          status: "pending",
-          errorMessage: undefined,
-          decidedByUserId: currentUserId,
-          createdAt: now,
-          updatedAt: now,
-        };
-        const nextList: RevisionProposal[] = [
-          revised,
-          ...proposals.map(p =>
-            p.proposalId === parent.proposalId
-              ? {
-                  ...p,
-                  status: "superseded" as const,
-                  supersededByProposalId: nextProposalId,
-                  updatedAt: now,
-                }
-              : p,
-          ),
-        ];
-        await saveRevisionProposals(ctx, nextList);
+      const adminPairingReserve = role >= ADMIN && !playgroundLocked ? 4 : 0;
+      const actionTail = gate.tryReserve(adminPairingReserve + 14, "proposal_revise_tail");
+      if (!actionTail) {
         return {
-          error: null,
-          revised,
-          parentId: parent.proposalId,
-          conversationId: parent.conversationId,
-          now,
+          ok: false,
+          error: "BRIDGE_BUDGET_DEFERRED",
+          deferred: true,
+          message: "Insufficient sandbox bridge budget for proposal revision; retry in a fresh request.",
         };
-      });
-
-      if (outcome.error) {
-        return outcome.error;
       }
-
-      if (outcome.revised) {
-        const updatedThreads = await mutateThreads(
-          ctx,
-          [outcome.conversationId],
-          current => {
-            const next = current.map(t => {
-              if (t.conversationId !== outcome.conversationId) return t;
+      const preRes = await loadRevisionProposalsWithMeta(gate);
+      const legacyMigrationPending = preRes.legacyMigrationPending;
+      return await actionTail.use(async tail => {
+        const tailGate = tail.asGate();
+        const threads = await loadThreads(tailGate);
+        const collections = await listSiteCollections(tailGate);
+        const connState = await readConnectionSettingsState(tailGate, extraEnv, collections);
+        const outcome = await withOpenClawStorageLock("proposals", async () => {
+          const proposals = tailGate.ctx.kv
+            ? normalizeV2Proposals(await tailGate.ctx.kv.get("revision_proposals_v2"))
+            : [];
+          const parent = proposals.find(p => p.proposalId === proposalId);
+          if (!parent) {
+            return {
+              error: {
+                ok: false,
+                error: "PROPOSAL_NOT_FOUND",
+                message: "Proposal no longer exists.",
+              } as Record<string, unknown>,
+            };
+          }
+          const owningThread = threads.find(t => t.conversationId === parent.conversationId);
+          if (owningThread && !isThreadVisibleToUser(owningThread, currentUserId)) {
+            return {
+              error: {
+                ok: false,
+                error: "FORBIDDEN",
+                message: "Conversation access denied.",
+              } as Record<string, unknown>,
+            };
+          }
+          const scopeErr = checkProposalConnectionScope(connState, parent.collection);
+          if (scopeErr) {
+            return { error: scopeErr };
+          }
+          if (parent.status !== "pending" && parent.status !== "failed") {
+            return {
+              error: {
+                ok: false,
+                error: "PROPOSAL_NOT_PENDING",
+                message: `Proposal cannot be revised because its status is "${parent.status}".`,
+              } as Record<string, unknown>,
+            };
+          }
+          const sanitizedPatch: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(editedFields)) {
+            if (!EXCLUDED_DRAFT_ONLY_FIELDS.has(k) && typeof v === "string") {
+              sanitizedPatch[k] = v;
+            }
+          }
+          if (Object.keys(sanitizedPatch).length === 0 || parent.entryId === "current") {
+            return {
+              error: {
+                ok: false,
+                error: "NO_CONCRETE_PATCH",
+                message:
+                  "Provide at least one draft-safe field edit on a concrete EmDash entry before revising.",
+              } as Record<string, unknown>,
+            };
+          }
+          const { item: storedEntry } = await getSingleContentItem(
+            tailGate,
+            parent.collection,
+            parent.entryId,
+            parent.locale,
+          );
+          if (!canCollectionStageDraft(collections, parent.collection, storedEntry?.status ?? "published")) {
+            return {
+              error: {
+                ok: false,
+                error: "REVISIONS_NOT_SUPPORTED",
+                message: `Collection "${parent.collection}" does not support staging drafts for ${storedEntry?.status ?? "published"} entries — saving would modify live content immediately.`,
+              } as Record<string, unknown>,
+            };
+          }
+          const now = new Date().toISOString();
+          const nextProposalId = csprngId("prop_", 8);
+          const mergedFields = { ...parent.proposedFields, ...sanitizedPatch };
+          const existingDiffFields = new Set(parent.diffs.map(d => d.field));
+          const updatedExistingDiffs = parent.diffs
+            .filter(d => d.field in mergedFields)
+            .map(d =>
+              d.field in sanitizedPatch
+                ? {
+                    ...d,
+                    after: sanitizedPatch[d.field] as string,
+                    ...countDiffLines(
+                      d.before === "(empty)" ? "" : d.before,
+                      sanitizedPatch[d.field] as string,
+                    ),
+                  }
+                : d,
+            );
+          const addedDiffs: ContentFieldDiff[] = Object.entries(sanitizedPatch)
+            .filter(([field]) => !existingDiffFields.has(field))
+            .map(([field, val]) => {
+              const rawBefore = storedEntry?.fields[field];
+              const beforeVal =
+                typeof rawBefore === "string"
+                  ? rawBefore
+                  : field === "title" || field === "name"
+                    ? (storedEntry?.title ?? "")
+                    : "";
               return {
-                ...t,
-                messages: t.messages.map(m =>
-                  m.proposalIds?.includes(outcome.parentId)
-                    ? {
-                        ...m,
-                        proposalIds: m.proposalIds.map(id =>
-                          id === outcome.parentId ? outcome.revised.proposalId : id,
-                        ),
-                      }
-                    : m,
-                ),
+                field,
+                label: field,
+                before: beforeVal || "(empty)",
+                after: String(val),
+                ...countDiffLines(beforeVal, String(val)),
               };
             });
-            return { threads: next, result: next };
-          },
-        );
-
-        publishOpenClawEvent({
-          type: "proposal_updated",
-          proposal: outcome.revised,
-          timestamp: outcome.now,
-          ...resolveThreadAudience(updatedThreads, outcome.conversationId, currentUserId),
+          const nextDiffs = [...updatedExistingDiffs, ...addedDiffs];
+          const revised: RevisionProposal = {
+            ...parent,
+            proposalId: nextProposalId,
+            revisionNumber: (parent.revisionNumber ?? 1) + 1,
+            supersedesProposalId: parent.proposalId,
+            baseRev:
+              parent.baseRev === "pending-browser-rev" && storedEntry?._rev
+                ? storedEntry._rev
+                : parent.baseRev,
+            proposedFields: mergedFields,
+            diffs: nextDiffs,
+            status: "pending",
+            errorMessage: undefined,
+            decidedByUserId: currentUserId,
+            createdAt: now,
+            updatedAt: now,
+          };
+          const nextList: RevisionProposal[] = [
+            revised,
+            ...proposals.map(p =>
+              p.proposalId === parent.proposalId
+                ? {
+                    ...p,
+                    status: "superseded" as const,
+                    supersededByProposalId: nextProposalId,
+                    updatedAt: now,
+                  }
+                : p,
+            ),
+          ];
+          await saveRevisionProposals(tailGate, nextList);
+          return {
+            error: null,
+            revised,
+            nextList,
+            parentId: parent.proposalId,
+            conversationId: parent.conversationId,
+            now,
+          };
         });
-        return {
-          ...((await buildWorkspaceSnapshot(
-            route,
-            ctx,
-            preferredConversationId,
-            boundEntry,
-          )) as unknown as Record<string, unknown>),
-          revisedProposalId: outcome.revised.proposalId,
-        };
-      }
+
+        if (outcome.error) {
+          return outcome.error;
+        }
+
+        if (outcome.revised) {
+          const updatedThreads = await mutateThreads(
+            tailGate,
+            [outcome.conversationId],
+            current => {
+              const next = current.map(t => {
+                if (t.conversationId !== outcome.conversationId) return t;
+                return {
+                  ...t,
+                  messages: t.messages.map(m =>
+                    m.proposalIds?.includes(outcome.parentId)
+                      ? {
+                          ...m,
+                          proposalIds: m.proposalIds.map(id =>
+                            id === outcome.parentId ? outcome.revised.proposalId : id,
+                          ),
+                        }
+                      : m,
+                  ),
+                };
+              });
+              return { threads: next, result: next };
+            },
+          );
+
+          publishOpenClawEvent({
+            type: "proposal_updated",
+            proposal: outcome.revised,
+            timestamp: outcome.now,
+            ...resolveThreadAudience(updatedThreads, outcome.conversationId, currentUserId),
+          });
+          return {
+            ...((await buildWorkspaceSnapshot(
+              tailGate,
+              route,
+              preferredConversationId,
+              boundEntry,
+              {
+                ...basePreloaded,
+                collections,
+                connState,
+                threads: updatedThreads,
+                proposals: outcome.nextList,
+                legacyMigrationPending,
+              },
+            )) as unknown as Record<string, unknown>),
+            revisedProposalId: outcome.revised.proposalId,
+          };
+        }
+        return (await buildWorkspaceSnapshot(
+          tailGate,
+          route,
+          preferredConversationId,
+          boundEntry,
+          { ...basePreloaded, collections, connState, threads, legacyMigrationPending },
+        )) as unknown as Record<string, unknown>;
+      });
     }
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      basePreloaded,
     )) as unknown as Record<string, unknown>;
   }
 
@@ -3413,149 +3929,178 @@ async function handleOpenclawChatRoute(
       };
     }
 
-    await loadRevisionProposals(ctx);
-    const threads = await loadThreads(ctx);
-    const collections = await listSiteCollections(ctx);
-    const connState = await readConnectionSettingsState(ctx, extraEnv);
+    const adminPairingReserve = role >= ADMIN && !playgroundLocked ? 4 : 0;
+    const actionTail = gate.tryReserve(adminPairingReserve + 9, "proposal_apply_tail");
+    if (!actionTail) {
+      return {
+        ok: false,
+        error: "BRIDGE_BUDGET_DEFERRED",
+        deferred: true,
+        message: "Insufficient sandbox bridge budget to apply proposal; retry in a fresh request.",
+      };
+    }
 
-    const outcome = await withOpenClawStorageLock("proposals", async () => {
-      const proposals = ctx.kv
-        ? normalizeV2Proposals(await ctx.kv.get("revision_proposals_v2"))
-        : [];
-      const target = proposals.find(p => p.proposalId === proposalId);
-      if (!target) {
-        return {
-          error: {
-            ok: false,
-            error: "PROPOSAL_NOT_FOUND",
-            message: "Proposal no longer exists.",
-          } as Record<string, unknown>,
-          applyReady: false,
-        };
-      }
-      const owningThread = threads.find(t => t.conversationId === target.conversationId);
-      if (owningThread && !isThreadVisibleToUser(owningThread, currentUserId)) {
-        return {
-          error: {
-            ok: false,
-            error: "FORBIDDEN",
-            message: "Conversation access denied.",
-          } as Record<string, unknown>,
-          applyReady: false,
-        };
-      }
-      if (Object.keys(target.proposedFields ?? {}).length === 0 || target.entryId === "current") {
-        return {
-          error: {
-            ok: false,
-            error: "NO_CONCRETE_PATCH",
-            message: "Summary-only proposal has no concrete field patch and cannot be applied.",
-          } as Record<string, unknown>,
-          applyReady: false,
-        };
-      }
-      if (target.status !== "pending" && target.status !== "failed") {
-        return {
-          error: {
-            ok: false,
-            error: "PROPOSAL_NOT_PENDING",
-            message: `Proposal cannot be applied because its status is "${target.status}".`,
-          } as Record<string, unknown>,
-          applyReady: false,
-        };
-      }
-      const scopeErr = checkProposalConnectionScope(connState, target.collection);
-      if (scopeErr) {
-        return {
-          error: scopeErr,
-          applyReady: false,
-        };
-      }
+    const preRes = await loadRevisionProposalsWithMeta(gate);
+    const legacyMigrationPending = preRes.legacyMigrationPending;
+    return await actionTail.use(async tail => {
+      const tailGate = tail.asGate();
+      const threads = await loadThreads(tailGate);
+      const collections = await listSiteCollections(tailGate);
+      const connState = await readConnectionSettingsState(tailGate, extraEnv, collections);
 
-      const baseCheck = await doesStoredEntryMatchProposalBase(ctx, target);
-      const entryStatus = baseCheck.item?.status ?? "published";
-      if (!canCollectionStageDraft(collections, target.collection, entryStatus)) {
-        return {
-          error: {
-            ok: false,
-            error: "REVISIONS_NOT_SUPPORTED",
-            message: `Collection "${target.collection}" does not support staging drafts for ${entryStatus} entries — saving would modify live content immediately.`,
-          } as Record<string, unknown>,
-          applyReady: false,
-        };
-      }
+      const outcome = await withOpenClawStorageLock("proposals", async () => {
+        const proposals = tailGate.ctx.kv
+          ? normalizeV2Proposals(await tailGate.ctx.kv.get("revision_proposals_v2"))
+          : [];
+        const target = proposals.find(p => p.proposalId === proposalId);
+        if (!target) {
+          return {
+            error: {
+              ok: false,
+              error: "PROPOSAL_NOT_FOUND",
+              message: "Proposal no longer exists.",
+            } as Record<string, unknown>,
+            applyReady: false,
+            savedProposals: proposals,
+          };
+        }
+        const owningThread = threads.find(t => t.conversationId === target.conversationId);
+        if (owningThread && !isThreadVisibleToUser(owningThread, currentUserId)) {
+          return {
+            error: {
+              ok: false,
+              error: "FORBIDDEN",
+              message: "Conversation access denied.",
+            } as Record<string, unknown>,
+            applyReady: false,
+            savedProposals: proposals,
+          };
+        }
+        if (Object.keys(target.proposedFields ?? {}).length === 0 || target.entryId === "current") {
+          return {
+            error: {
+              ok: false,
+              error: "NO_CONCRETE_PATCH",
+              message: "Summary-only proposal has no concrete field patch and cannot be applied.",
+            } as Record<string, unknown>,
+            applyReady: false,
+            savedProposals: proposals,
+          };
+        }
+        if (target.status !== "pending" && target.status !== "failed") {
+          return {
+            error: {
+              ok: false,
+              error: "PROPOSAL_NOT_PENDING",
+              message: `Proposal cannot be applied because its status is "${target.status}".`,
+            } as Record<string, unknown>,
+            applyReady: false,
+            savedProposals: proposals,
+          };
+        }
+        const scopeErr = checkProposalConnectionScope(connState, target.collection);
+        if (scopeErr) {
+          return {
+            error: scopeErr,
+            applyReady: false,
+            savedProposals: proposals,
+          };
+        }
 
-      const hasOpaqueTargetRev =
-        Boolean(target.baseRev) &&
-        !target.baseRev.startsWith("v") &&
-        target.baseRev !== "pending-browser-rev";
-      const revMismatch =
-        Boolean(expectedRev) && hasOpaqueTargetRev && target.baseRev !== expectedRev;
+        const baseCheck = await doesStoredEntryMatchProposalBase(tailGate, target);
+        const entryStatus = baseCheck.item?.status ?? "published";
+        if (!canCollectionStageDraft(collections, target.collection, entryStatus)) {
+          return {
+            error: {
+              ok: false,
+              error: "REVISIONS_NOT_SUPPORTED",
+              message: `Collection "${target.collection}" does not support staging drafts for ${entryStatus} entries — saving would modify live content immediately.`,
+            } as Record<string, unknown>,
+            applyReady: false,
+            savedProposals: proposals,
+          };
+        }
 
-      const now = new Date().toISOString();
-      if ((baseCheck.checked && !baseCheck.matches) || revMismatch) {
-        let conflicted: RevisionProposal | undefined;
+        const hasOpaqueTargetRev =
+          Boolean(target.baseRev) &&
+          !target.baseRev.startsWith("v") &&
+          target.baseRev !== "pending-browser-rev";
+        const revMismatch =
+          Boolean(expectedRev) && hasOpaqueTargetRev && target.baseRev !== expectedRev;
+
+        const now = new Date().toISOString();
+        if ((baseCheck.checked && !baseCheck.matches) || revMismatch) {
+          let conflicted: RevisionProposal | undefined;
+          const next = proposals.map(p => {
+            if (p.proposalId !== proposalId) return p;
+            conflicted = {
+              ...p,
+              status: "conflict",
+              conflictRev: expectedRev ?? baseCheck.item?._rev,
+              errorMessage: "Entry was modified by another save since this proposal was created.",
+              updatedAt: now,
+            };
+            return conflicted;
+          });
+          await saveRevisionProposals(tailGate, next);
+          if (conflicted) {
+            publishOpenClawEvent({
+              type: "proposal_updated",
+              proposal: conflicted,
+              timestamp: now,
+              ...resolveThreadAudience(threads, target.conversationId, currentUserId),
+            });
+          }
+          return { error: null, applyReady: false, savedProposals: next };
+        }
+
+        let applying: RevisionProposal | undefined;
         const next = proposals.map(p => {
           if (p.proposalId !== proposalId) return p;
-          conflicted = {
+          applying = {
             ...p,
-            status: "conflict",
-            conflictRev: expectedRev ?? baseCheck.item?._rev,
-            errorMessage: "Entry was modified by another save since this proposal was created.",
+            status: "applying",
+            decidedByUserId: currentUserId,
+            ...(expectedRev ? { baseRev: expectedRev } : {}),
+            errorMessage: undefined,
             updatedAt: now,
           };
-          return conflicted;
+          return applying;
         });
-        await saveRevisionProposals(ctx, next);
-        if (conflicted) {
+        await saveRevisionProposals(tailGate, next);
+        if (applying) {
           publishOpenClawEvent({
             type: "proposal_updated",
-            proposal: conflicted,
+            proposal: applying,
             timestamp: now,
             ...resolveThreadAudience(threads, target.conversationId, currentUserId),
           });
         }
-        return { error: null, applyReady: false };
-      }
-
-      let applying: RevisionProposal | undefined;
-      const next = proposals.map(p => {
-        if (p.proposalId !== proposalId) return p;
-        applying = {
-          ...p,
-          status: "applying",
-          decidedByUserId: currentUserId,
-          ...(expectedRev ? { baseRev: expectedRev } : {}),
-          errorMessage: undefined,
-          updatedAt: now,
-        };
-        return applying;
+        return { error: null, applyReady: true, savedProposals: next };
       });
-      await saveRevisionProposals(ctx, next);
-      if (applying) {
-        publishOpenClawEvent({
-          type: "proposal_updated",
-          proposal: applying,
-          timestamp: now,
-          ...resolveThreadAudience(threads, target.conversationId, currentUserId),
-        });
+
+      if (outcome.error) {
+        return outcome.error;
       }
-      return { error: null, applyReady: true };
+
+      return {
+        ...((await buildWorkspaceSnapshot(
+          tailGate,
+          route,
+          preferredConversationId,
+          boundEntry,
+          {
+            ...basePreloaded,
+            collections,
+            connState,
+            threads,
+            proposals: outcome.savedProposals,
+            legacyMigrationPending,
+          },
+        )) as unknown as Record<string, unknown>),
+        applyReady: outcome.applyReady,
+      };
     });
-
-    if (outcome.error) {
-      return outcome.error;
-    }
-
-    return {
-      ...((await buildWorkspaceSnapshot(
-        route,
-        ctx,
-        preferredConversationId,
-        boundEntry,
-      )) as unknown as Record<string, unknown>),
-      applyReady: outcome.applyReady,
-    };
   }
 
   if (action === "record_proposal_receipt" || action === "reconcile_proposal") {
@@ -3569,200 +4114,244 @@ async function handleOpenclawChatRoute(
     const clientVerifiedMatch =
       typeof input.clientVerifiedMatch === "boolean" ? input.clientVerifiedMatch : undefined;
 
+    let preloadedThreads: ConversationThread[] | undefined;
+    let preloadedConnState: ConnectionSettingsReadState | undefined;
+    let preloadedProposals: RevisionProposal[] | undefined;
+    let legacyMigrationPending = false;
+
     if (proposalId) {
-      await loadRevisionProposals(ctx);
-      const threads = await loadThreads(ctx);
-      const connState = await readConnectionSettingsState(ctx, extraEnv);
-      const outcome = await withOpenClawStorageLock("proposals", async () => {
-        const proposals = ctx.kv
-          ? normalizeV2Proposals(await ctx.kv.get("revision_proposals_v2"))
-          : [];
-        const target = proposals.find(p => p.proposalId === proposalId);
-        if (!target) return { error: null as Record<string, unknown> | null };
-        const owningThread = threads.find(t => t.conversationId === target.conversationId);
-        if (owningThread && !isThreadVisibleToUser(owningThread, currentUserId)) {
-          return {
-            error: {
-              ok: false,
-              error: "FORBIDDEN",
-              message: "Conversation access denied.",
-            },
-          };
-        }
-
-        const isFinalizedProposal =
-          target.status === "applied" ||
-          target.status === "rejected" ||
-          target.status === "superseded";
-
-        if (action === "record_proposal_receipt") {
-          const validReceiptStatuses = new Set<ProposalLifecycleStatus>([
-            "applied",
-            "conflict",
-            "failed",
-            "outcome_unknown",
-            "rejected",
-          ]);
-          if (!statusRaw || !validReceiptStatuses.has(statusRaw)) {
+      const adminPairingReserve = role >= ADMIN && !playgroundLocked ? 4 : 0;
+      const actionTail = gate.tryReserve(adminPairingReserve + 9, "proposal_receipt_tail");
+      if (!actionTail) {
+        return {
+          ok: false,
+          error: "BRIDGE_BUDGET_DEFERRED",
+          deferred: true,
+          message: "Insufficient sandbox bridge budget to record proposal receipt; retry in a fresh request.",
+        };
+      }
+      const preRes = await loadRevisionProposalsWithMeta(gate);
+      preloadedProposals = preRes.proposals;
+      legacyMigrationPending = preRes.legacyMigrationPending;
+      return await actionTail.use(async tail => {
+        const tailGate = tail.asGate();
+        const threads = await loadThreads(tailGate);
+        preloadedThreads = threads;
+        const connState = await readConnectionSettingsState(tailGate, extraEnv);
+        preloadedConnState = connState;
+        const outcome = await withOpenClawStorageLock("proposals", async () => {
+          const proposals = tailGate.ctx.kv
+            ? normalizeV2Proposals(await tailGate.ctx.kv.get("revision_proposals_v2"))
+            : [];
+          const target = proposals.find(p => p.proposalId === proposalId);
+          if (!target) return { error: null as Record<string, unknown> | null, savedProposals: proposals };
+          const owningThread = threads.find(t => t.conversationId === target.conversationId);
+          if (owningThread && !isThreadVisibleToUser(owningThread, currentUserId)) {
             return {
               error: {
                 ok: false,
-                error: "INVALID_RECEIPT_STATUS",
-                message: "Unsupported proposal receipt status.",
+                error: "FORBIDDEN",
+                message: "Conversation access denied.",
               },
+              savedProposals: proposals,
             };
           }
-          if (isFinalizedProposal) {
-            return {
-              error: {
-                ok: false,
-                error: "PROPOSAL_ALREADY_FINALIZED",
-                message: `Proposal cannot transition to "${statusRaw}" because its status is "${target.status}".`,
-              },
-            };
+
+          const isFinalizedProposal =
+            target.status === "applied" ||
+            target.status === "rejected" ||
+            target.status === "superseded";
+
+          if (action === "record_proposal_receipt") {
+            const validReceiptStatuses = new Set<ProposalLifecycleStatus>([
+              "applied",
+              "conflict",
+              "failed",
+              "outcome_unknown",
+              "rejected",
+            ]);
+            if (!statusRaw || !validReceiptStatuses.has(statusRaw)) {
+              return {
+                error: {
+                  ok: false,
+                  error: "INVALID_RECEIPT_STATUS",
+                  message: "Unsupported proposal receipt status.",
+                },
+                savedProposals: proposals,
+              };
+            }
+            if (isFinalizedProposal) {
+              return {
+                error: {
+                  ok: false,
+                  error: "PROPOSAL_ALREADY_FINALIZED",
+                  message: `Proposal cannot transition to "${statusRaw}" because its status is "${target.status}".`,
+                },
+                savedProposals: proposals,
+              };
+            }
+            if (
+              statusRaw === "rejected" &&
+              target.status !== "pending" &&
+              target.status !== "conflict" &&
+              target.status !== "failed"
+            ) {
+              return {
+                error: {
+                  ok: false,
+                  error: "PROPOSAL_ALREADY_FINALIZED",
+                  message: `Proposal cannot be rejected because its status is "${target.status}".`,
+                },
+                savedProposals: proposals,
+              };
+            }
+            if (
+              (statusRaw === "conflict" || statusRaw === "failed") &&
+              target.status === "outcome_unknown"
+            ) {
+              return {
+                error: {
+                  ok: false,
+                  error: "PROPOSAL_RECONCILIATION_REQUIRED",
+                  message:
+                    'Proposal save outcome is unknown; reconcile with EmDash before recording a conflict or failure.',
+                },
+                savedProposals: proposals,
+              };
+            }
+          } else {
+            if (target.status === "applied") {
+              return { error: null, savedProposals: proposals };
+            }
+            if (target.status !== "applying" && target.status !== "outcome_unknown") {
+              return {
+                error: {
+                  ok: false,
+                  error: "PROPOSAL_NOT_PENDING",
+                  message: `Proposal cannot be reconciled because its status is "${target.status}".`,
+                },
+                savedProposals: proposals,
+              };
+            }
           }
+
+          let verifiedStatus: ProposalLifecycleStatus =
+            action === "reconcile_proposal" ? target.status : (statusRaw ?? target.status);
+          let reconciledServerSide = target.reconciledServerSide;
+          let finalError = errorMessage;
+          let finalAppliedRev = appliedRev;
+
           if (
-            statusRaw === "rejected" &&
-            target.status !== "pending" &&
-            target.status !== "conflict" &&
-            target.status !== "failed"
+            (verifiedStatus === "applied" || verifiedStatus === "outcome_unknown") &&
+            Object.keys(target.proposedFields ?? {}).length === 0
           ) {
             return {
               error: {
                 ok: false,
-                error: "PROPOSAL_ALREADY_FINALIZED",
-                message: `Proposal cannot be rejected because its status is "${target.status}".`,
-              },
-            };
-          }
-          if (
-            (statusRaw === "conflict" || statusRaw === "failed") &&
-            target.status === "outcome_unknown"
-          ) {
-            return {
-              error: {
-                ok: false,
-                error: "PROPOSAL_RECONCILIATION_REQUIRED",
+                error: "NO_CONCRETE_PATCH",
                 message:
-                  'Proposal save outcome is unknown; reconcile with EmDash before recording a conflict or failure.',
+                  "Summary-only proposal has no concrete field patch and cannot be marked applied.",
               },
+              savedProposals: proposals,
             };
           }
-        } else {
-          if (target.status === "applied") {
-            return { error: null };
+          if (
+            action === "record_proposal_receipt" &&
+            (verifiedStatus === "applied" || verifiedStatus === "outcome_unknown") &&
+            target.status !== "applying"
+          ) {
+            const scopeErr = checkProposalConnectionScope(connState, target.collection);
+            if (scopeErr) {
+              return { error: scopeErr, savedProposals: proposals };
+            }
           }
-          if (target.status !== "applying" && target.status !== "outcome_unknown") {
-            return {
-              error: {
-                ok: false,
-                error: "PROPOSAL_NOT_PENDING",
-                message: `Proposal cannot be reconciled because its status is "${target.status}".`,
-              },
+
+          // Server-side content reconciliation: never trust a browser `applied` claim if stored CMS fields disagree,
+          // and recover `outcome_unknown` / interrupted `applying` saves deterministically!
+          if (
+            verifiedStatus === "applied" ||
+            verifiedStatus === "outcome_unknown" ||
+            action === "reconcile_proposal"
+          ) {
+            const check = await verifyFieldsOnStoredEntry(tailGate, target);
+            if (check.checked) {
+              reconciledServerSide = true;
+              if (check.matches) {
+                verifiedStatus = "applied";
+                finalError = undefined;
+              } else if (verifiedStatus === "applied") {
+                verifiedStatus = "outcome_unknown";
+                finalError =
+                  "Save acknowledgement could not be verified against stored EmDash content. Click Reconcile to re-check.";
+              } else if (action === "reconcile_proposal") {
+                verifiedStatus = "pending";
+                finalError =
+                  "Stored EmDash entry still has prior content — the interrupted save did not apply. Safe to retry.";
+              }
+            } else if (action === "reconcile_proposal" && clientVerifiedMatch !== undefined) {
+              reconciledServerSide = false;
+              if (clientVerifiedMatch) {
+                verifiedStatus = "applied";
+                finalAppliedRev = finalAppliedRev ?? observedRev;
+                finalError = undefined;
+              } else {
+                verifiedStatus = "pending";
+                finalError =
+                  "Stored EmDash draft still has prior content — the interrupted save did not apply. Safe to retry.";
+              }
+            }
+          }
+
+          let updatedProposal: RevisionProposal | undefined;
+          const next = proposals.map(p => {
+            if (p.proposalId !== proposalId) return p;
+            updatedProposal = {
+              ...p,
+              status: verifiedStatus,
+              decidedByUserId: currentUserId,
+              ...(reconciledServerSide !== undefined ? { reconciledServerSide } : {}),
+              ...(baseRev ? { baseRev } : {}),
+              ...(finalAppliedRev ? { appliedRev: finalAppliedRev } : {}),
+              ...(conflictRev ? { conflictRev } : {}),
+              errorMessage: finalError,
+              updatedAt: new Date().toISOString(),
             };
-          }
-        }
-
-        let verifiedStatus: ProposalLifecycleStatus =
-          action === "reconcile_proposal" ? target.status : (statusRaw ?? target.status);
-        let reconciledServerSide = target.reconciledServerSide;
-        let finalError = errorMessage;
-        let finalAppliedRev = appliedRev;
-
-        if (
-          (verifiedStatus === "applied" || verifiedStatus === "outcome_unknown") &&
-          Object.keys(target.proposedFields ?? {}).length === 0
-        ) {
-          return {
-            error: {
-              ok: false,
-              error: "NO_CONCRETE_PATCH",
-              message:
-                "Summary-only proposal has no concrete field patch and cannot be marked applied.",
-            },
-          };
-        }
-        if (
-          action === "record_proposal_receipt" &&
-          (verifiedStatus === "applied" || verifiedStatus === "outcome_unknown") &&
-          target.status !== "applying"
-        ) {
-          const scopeErr = checkProposalConnectionScope(connState, target.collection);
-          if (scopeErr) {
-            return { error: scopeErr };
-          }
-        }
-
-        // Server-side content reconciliation: never trust a browser `applied` claim if stored CMS fields disagree,
-        // and recover `outcome_unknown` / interrupted `applying` saves deterministically!
-        if (
-          verifiedStatus === "applied" ||
-          verifiedStatus === "outcome_unknown" ||
-          action === "reconcile_proposal"
-        ) {
-          const check = await verifyFieldsOnStoredEntry(ctx, target);
-          if (check.checked) {
-            reconciledServerSide = true;
-            if (check.matches) {
-              verifiedStatus = "applied";
-              finalError = undefined;
-            } else if (verifiedStatus === "applied") {
-              verifiedStatus = "outcome_unknown";
-              finalError =
-                "Save acknowledgement could not be verified against stored EmDash content. Click Reconcile to re-check.";
-            } else if (action === "reconcile_proposal") {
-              verifiedStatus = "pending";
-              finalError =
-                "Stored EmDash entry still has prior content — the interrupted save did not apply. Safe to retry.";
-            }
-          } else if (action === "reconcile_proposal" && clientVerifiedMatch !== undefined) {
-            reconciledServerSide = false;
-            if (clientVerifiedMatch) {
-              verifiedStatus = "applied";
-              finalAppliedRev = finalAppliedRev ?? observedRev;
-              finalError = undefined;
-            } else {
-              verifiedStatus = "pending";
-              finalError =
-                "Stored EmDash draft still has prior content — the interrupted save did not apply. Safe to retry.";
-            }
-          }
-        }
-
-        let updatedProposal: RevisionProposal | undefined;
-        const next = proposals.map(p => {
-          if (p.proposalId !== proposalId) return p;
-          updatedProposal = {
-            ...p,
-            status: verifiedStatus,
-            decidedByUserId: currentUserId,
-            ...(reconciledServerSide !== undefined ? { reconciledServerSide } : {}),
-            ...(baseRev ? { baseRev } : {}),
-            ...(finalAppliedRev ? { appliedRev: finalAppliedRev } : {}),
-            ...(conflictRev ? { conflictRev } : {}),
-            errorMessage: finalError,
-            updatedAt: new Date().toISOString(),
-          };
-          return updatedProposal;
-        });
-        await saveRevisionProposals(ctx, next);
-        if (updatedProposal) {
-          publishOpenClawEvent({
-            type: "proposal_updated",
-            proposal: updatedProposal,
-            timestamp: new Date().toISOString(),
-            ...resolveThreadAudience(threads, target.conversationId, currentUserId),
+            return updatedProposal;
           });
-        }
-        return { error: null };
+          await saveRevisionProposals(tailGate, next);
+          if (updatedProposal) {
+            publishOpenClawEvent({
+              type: "proposal_updated",
+              proposal: updatedProposal,
+              timestamp: new Date().toISOString(),
+              ...resolveThreadAudience(threads, target.conversationId, currentUserId),
+            });
+          }
+          return { error: null, savedProposals: next };
+        });
+        if (outcome.error) return outcome.error;
+        preloadedProposals = outcome.savedProposals;
+        return (await buildWorkspaceSnapshot(
+          tailGate,
+          route,
+          preferredConversationId,
+          boundEntry,
+          {
+            ...basePreloaded,
+            legacyMigrationPending,
+            ...(preloadedConnState ? { connState: preloadedConnState } : {}),
+            ...(preloadedThreads ? { threads: preloadedThreads } : {}),
+            ...(preloadedProposals ? { proposals: preloadedProposals } : {}),
+          },
+        )) as unknown as Record<string, unknown>;
       });
-      if (outcome.error) return outcome.error;
     }
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      basePreloaded,
     )) as unknown as Record<string, unknown>;
   }
 
@@ -3792,7 +4381,8 @@ async function handleOpenclawChatRoute(
       };
     }
 
-    const connection = await readConnectionSettings(ctx, extraEnv);
+    const connState = await readConnectionSettingsState(gate, extraEnv);
+    const connection = connState.connection;
     if (!connection?.allowGatewayExecApprovals) {
       return {
         ok: false,
@@ -3819,9 +4409,9 @@ async function handleOpenclawChatRoute(
       resolvedByUserId: currentUserId,
     });
 
-    if (res.approval) {
-      await upsertPersistedExecApprovals(ctx, [res.approval]);
-    }
+    const savedApprovals = res.approval
+      ? await upsertPersistedExecApprovals(gate, [res.approval])
+      : undefined;
 
     if (!res.ok) {
       return {
@@ -3832,17 +4422,23 @@ async function handleOpenclawChatRoute(
     }
 
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      {
+        ...basePreloaded,
+        connState,
+        ...(savedApprovals ? { execApprovals: savedApprovals } : {}),
+      },
     )) as unknown as Record<string, unknown>;
   }
 
   if (action === "stop_turn") {
-    const connection = await readConnectionSettings(ctx, extraEnv);
+    const connState = await readConnectionSettingsState(gate, extraEnv);
+    const connection = connState.connection;
     const bridge = getHostGatewayBridge();
-    const initialThreads = await loadThreads(ctx);
+    const initialThreads = await loadThreads(gate);
     const target = initialThreads.find(
       t =>
         isThreadVisibleToUser(t, currentUserId) &&
@@ -3857,10 +4453,11 @@ async function handleOpenclawChatRoute(
         };
       }
       return (await buildWorkspaceSnapshot(
+        gate,
         route,
-        ctx,
         preferredConversationId,
         boundEntry,
+        { ...basePreloaded, connState, threads: initialThreads },
       )) as unknown as Record<string, unknown>;
     }
     if (connection && classifyTransportMode(connection.gatewayUrl) === "gateway-ws") {
@@ -3889,8 +4486,8 @@ async function handleOpenclawChatRoute(
     }
 
     const targetId = target.conversationId;
-    await stopPairedAgentTurns(ctx, targetId, currentUserId);
-    await mutateThreads(ctx, [targetId], current => {
+    await stopPairedAgentTurns(gate, targetId, currentUserId);
+    const updatedThreads = await mutateThreads(gate, [targetId], current => {
       const next = current.map(t => {
         if (t.conversationId !== targetId || !isThreadVisibleToUser(t, currentUserId)) return t;
         return {
@@ -3906,13 +4503,14 @@ async function handleOpenclawChatRoute(
           ),
         };
       });
-      return { threads: next, result: undefined };
+      return { threads: next, result: next };
     });
     return (await buildWorkspaceSnapshot(
+      gate,
       route,
-      ctx,
       preferredConversationId,
       boundEntry,
+      { ...basePreloaded, connState, threads: updatedThreads },
     )) as unknown as Record<string, unknown>;
   }
 
@@ -3926,9 +4524,9 @@ async function handleOpenclawChatRoute(
       };
     }
 
-    const connState = await readConnectionSettingsState(ctx, extraEnv);
+    const connState = await readConnectionSettingsState(gate, extraEnv);
     let connection = connState.connection;
-    const collections = await listSiteCollections(ctx);
+    const collections = await listSiteCollections(gate);
     if (!connection && !connState.error && !playgroundLocked && role >= ADMIN) {
       connection = {
         gatewayUrl: "https://agent-session.openclaw.local",
@@ -3938,7 +4536,7 @@ async function handleOpenclawChatRoute(
         allowGatewayExecApprovals: false,
         enabledCollections: collections.map(c => c.slug),
       };
-      await persistConnectionSettings(ctx, connection);
+      await persistConnectionSettings(gate, connection);
     }
 
     const enabledSlugs = connection
@@ -3948,8 +4546,9 @@ async function handleOpenclawChatRoute(
     const agentId = connection?.agentId ?? "openclaw";
     const authorityMode = connection?.authorityMode ?? "read_only";
     const transportMode = connection ? classifyTransportMode(connection.gatewayUrl) : "paired-agent";
+    const isAdmin = role >= ADMIN;
 
-    if (connection && transportMode === "live-gateway" && role < ADMIN) {
+    if (connection && transportMode === "live-gateway" && !isAdmin) {
       return {
         ok: false,
         error: "FORBIDDEN",
@@ -3959,7 +4558,7 @@ async function handleOpenclawChatRoute(
     }
 
     if (/^\/?approve(?:@[^\s]+)?(?:\s|$)/i.test(prompt.trim())) {
-      if (role < ADMIN) {
+      if (!isAdmin) {
         return {
           ok: false,
           error: "GATEWAY_APPROVAL_FORBIDDEN",
@@ -3974,6 +4573,48 @@ async function handleOpenclawChatRoute(
             "Inline Gateway approvals are disabled. Enable allowGatewayExecApprovals in Gateway settings or approve in OpenClaw Control UI.",
         };
       }
+    }
+
+    const bridge = getHostGatewayBridge();
+    const snapshotTailReserve = (isAdmin && !playgroundLocked ? 4 : 0) + 5;
+    let transportTailReserve: number;
+    if (connection && transportMode === "gateway-ws") {
+      const credReserve = bridge
+        ? !connection.deviceIdentity || connection.bootstrapToken || !connection.deviceToken
+          ? 4
+          : 2
+        : 0;
+      const proposalVerifyReserve = authorityMode === "propose_with_approval" ? 2 : 0;
+      transportTailReserve = 2 + credReserve + proposalVerifyReserve + 2 + snapshotTailReserve;
+    } else if (connection && transportMode === "live-gateway") {
+      const proposalVerifyReserve = authorityMode === "propose_with_approval" ? 2 : 0;
+      transportTailReserve = 1 + 1 + proposalVerifyReserve + 2 + snapshotTailReserve;
+    } else if (connection?.pairedAgentPoll && transportMode === "paired-agent") {
+      transportTailReserve = (action === "steer_turn" ? 2 : 0) + 1 + 2 + 2 + snapshotTailReserve;
+    } else {
+      const proposalReserve = authorityMode === "propose_with_approval" ? 3 : 0;
+      transportTailReserve = 1 + proposalReserve + 2 + snapshotTailReserve;
+    }
+
+    if (!gate.canAfford(2 + transportTailReserve)) {
+      return {
+        ok: false,
+        error: "BRIDGE_BUDGET_DEFERRED",
+        deferred: true,
+        message:
+          "Insufficient sandbox bridge budget to start and persist this turn; retry in a fresh request.",
+      };
+    }
+
+    const tailScope = gate.tryReserve(transportTailReserve, "send_message_tail");
+    if (!tailScope) {
+      return {
+        ok: false,
+        error: "BRIDGE_BUDGET_DEFERRED",
+        deferred: true,
+        message:
+          "Insufficient sandbox bridge budget to reserve persistence tail; retry in a fresh request.",
+      };
     }
 
     const now = new Date().toISOString();
@@ -3995,7 +4636,7 @@ async function handleOpenclawChatRoute(
       status: "streaming",
     };
 
-    const startedInfo = await mutateThreads(ctx, [], (current, protectedIds) => {
+    const startedInfo = await mutateThreads(gate, [], (current, protectedIds, canEvict) => {
       const ensured = ensureUserThreads(
         current,
         currentUserId,
@@ -4056,12 +4697,13 @@ async function handleOpenclawChatRoute(
           messages: [...t.messages, userMsg, placeholderAssistantMsg],
         };
       });
-      const retained = retainThreads(next, [
+      const allPreserve = [
         ...protectedIds,
         targetConvId,
         ...ensured.addedIds,
         ...ensured.reboundIds,
-      ]);
+      ];
+      const retained = canEvict ? retainThreads(next, allPreserve) : next;
       return {
         threads: retained,
         result: {
@@ -4069,6 +4711,7 @@ async function handleOpenclawChatRoute(
           targetConvId,
           sessionKey,
           switchedAgentSession,
+          nearThreadCap: wouldThreadMutationPotentiallyEvict(retained),
           initialAudience: {
             ownerUserId: targetThread.ownerUserId ?? currentUserId,
             visibility: targetThread.visibility ?? ("personal" as const),
@@ -4077,9 +4720,17 @@ async function handleOpenclawChatRoute(
       };
     });
 
+    const evictionEndTail = startedInfo.nearThreadCap
+      ? gate.tryReserve(5, "eviction_end_tail")
+      : null;
+
     const { targetThread, targetConvId, sessionKey, switchedAgentSession } = startedInfo;
-    const readLiveAudience = async () =>
-      resolveThreadAudience(await loadThreads(ctx), targetConvId, currentUserId);
+    const readLiveAudienceFrom = async (audienceGate: BridgeBudgetGate) => {
+      if (!audienceGate.canAfford(1)) {
+        return startedInfo.initialAudience;
+      }
+      return resolveThreadAudience(await loadThreads(audienceGate), targetConvId, currentUserId);
+    };
 
     publishOpenClawEvent({
       type: "turn_started",
@@ -4092,11 +4743,18 @@ async function handleOpenclawChatRoute(
 
     const toolCalls: ToolCallTrace[] = [];
     const gatheredEntries: CatalogEntrySummary[] = [];
+    const entriesByCollection = new Map<string, CatalogEntrySummary[]>();
+    const rawItemsByEntryKey = new Map<string, RawContentItem>();
     const effectiveBound = boundEntry ?? targetThread.boundEntry;
 
-    if (effectiveBound && enabledSlugs.includes(effectiveBound.collection)) {
+    if (
+      effectiveBound &&
+      enabledSlugs.includes(effectiveBound.collection) &&
+      gate.safeRemaining(BRIDGE_BUDGET_SAFE_CEILING) >= 3 &&
+      gate.canAfford(3)
+    ) {
       const { item, durationMs } = await getSingleContentItem(
-        ctx,
+        gate,
         effectiveBound.collection,
         effectiveBound.entryId,
         effectiveBound.locale,
@@ -4126,7 +4784,7 @@ async function handleOpenclawChatRoute(
           : null,
       };
       toolCalls.push(trace);
-      const toolAudience = await readLiveAudience();
+      const toolAudience = await readLiveAudienceFrom(gate);
       publishOpenClawEvent({
         type: "tool_call",
         conversationId: targetConvId,
@@ -4143,21 +4801,34 @@ async function handleOpenclawChatRoute(
         prompt.toLowerCase().includes(`@${slug.toLowerCase()}`) ||
         prompt.toLowerCase().includes(slug.toLowerCase()),
     );
-    const slugsToQuery =
+    const orderedSlugs =
       mentionedSlugs.length > 0
         ? mentionedSlugs
         : enabledSlugs.includes("products")
           ? ["products", ...enabledSlugs.filter(s => s !== "products").slice(0, 2)]
           : enabledSlugs.slice(0, 3);
+    const slugsToQuery = orderedSlugs.slice(0, MAX_COLLECTIONS_PER_TURN);
+    const deferredQueryCollections: string[] = orderedSlugs.slice(MAX_COLLECTIONS_PER_TURN);
 
-    for (const slug of slugsToQuery) {
-      const { items, durationMs } = await listCollectionItems(ctx, slug, 12);
+    const pendingToolTraces: ToolCallTrace[] = [];
+    for (let i = 0; i < slugsToQuery.length; i++) {
+      const slug = slugsToQuery[i]!;
+      const safeRemaining = gate.safeRemaining(BRIDGE_BUDGET_SAFE_CEILING);
+      if (safeRemaining < 2 || !gate.canAfford(2)) {
+        deferredQueryCollections.push(...slugsToQuery.slice(i));
+        break;
+      }
+      const { items, rawItems, durationMs } = await listCollectionItems(gate, slug, 12);
+      entriesByCollection.set(slug, items);
+      for (const rawIt of rawItems) {
+        rawItemsByEntryKey.set(`${slug}:${rawIt.id}`, rawIt);
+      }
       for (const it of items) {
         if (!gatheredEntries.some(e => e.collection === it.collection && e.id === it.id)) {
           gatheredEntries.push(it);
         }
       }
-      const trace: ToolCallTrace = {
+      pendingToolTraces.push({
         callId: csprngId(`call_${slug}_`, 4),
         name: "emdash.content.list",
         args: { collection: slug, limit: 12 },
@@ -4171,538 +4842,620 @@ async function handleOpenclawChatRoute(
           status: it.status,
           ...(it.priceSummary ? { price: it.priceSummary } : {}),
         })),
-      };
-      toolCalls.push(trace);
-      const listAudience = await readLiveAudience();
-      publishOpenClawEvent({
-        type: "tool_call",
-        conversationId: targetConvId,
-        messageId: assistantMsgId,
-        toolCall: trace,
-        timestamp: new Date().toISOString(),
-        ...listAudience,
       });
     }
 
-    const catalogDigest = collections
-      .filter(c => enabledSlugs.includes(c.slug))
-      .map(c => {
-        const colItems = gatheredEntries.filter(e => e.collection === c.slug);
-        const lines = colItems
-          .map(
-            e =>
-              `  - ${e.title} (collection="${e.collection}", id="${e.id}", slug="${e.slug}", status=${e.status}, fields=[${Object.keys(e.fields).join(",")}]${e.priceSummary ? `, price=${e.priceSummary}` : ""}${e.excerpt ? `, excerpt=${JSON.stringify(e.excerpt)}` : ""})`,
-          )
-          .join("\n");
-        return `Collection "${c.label}" (${c.slug}): ${colItems.length} items\n${lines || "  (empty)"}`;
-      })
-      .join("\n\n");
+    if (pendingToolTraces.length > 0) {
+      const listAudience = await readLiveAudienceFrom(gate);
+      for (const trace of pendingToolTraces) {
+        toolCalls.push(trace);
+        publishOpenClawEvent({
+          type: "tool_call",
+          conversationId: targetConvId,
+          messageId: assistantMsgId,
+          toolCall: trace,
+          timestamp: new Date().toISOString(),
+          ...listAudience,
+        });
+      }
+    }
+
+    const deferredDigestNote =
+      deferredQueryCollections.length > 0
+        ? `\n\nDeferred collections (budget continuation): ${deferredQueryCollections.join(", ")}`
+        : "";
+
+    const catalogDigest =
+      collections
+        .filter(c => enabledSlugs.includes(c.slug))
+        .map(c => {
+          if (deferredQueryCollections.includes(c.slug)) {
+            return `Collection "${c.label}" (${c.slug}): deferred (pending budget continuation)`;
+          }
+          const colItems = gatheredEntries.filter(e => e.collection === c.slug);
+          const lines = colItems
+            .map(
+              e =>
+                `  - ${e.title} (collection="${e.collection}", id="${e.id}", slug="${e.slug}", status=${e.status}, fields=[${Object.keys(e.fields).join(",")}]${e.priceSummary ? `, price=${e.priceSummary}` : ""}${e.excerpt ? `, excerpt=${JSON.stringify(e.excerpt)}` : ""})`,
+            )
+            .join("\n");
+          return `Collection "${c.label}" (${c.slug}): ${colItems.length} items\n${lines || "  (empty)"}`;
+        })
+        .join("\n\n") + deferredDigestNote;
 
     const proposalInstruction =
       authorityMode === "propose_with_approval"
         ? `\nAuthority: propose_with_approval (draft-only; never claim a CMS write was already applied). When proposing edits to an EmDash entry, include one \`\`\`emdash-proposal JSON block: {"collection":"...","entryId":"...","summary":"...","proposedFields":{"description":"..."}} using only draft-safe fields (title, excerpt, shortDescription, description, summary).`
         : `\nAuthority: read_only (inspect and answer only; do not emit emdash-proposal blocks).`;
 
-    const createdProposals: RevisionProposal[] = [];
-    const createdExecApprovals: GatewayExecApproval[] = [];
-    let assistantReply = "";
-    let turnFinalStatus: "completed" | "stopped" | "failed" = "completed";
-    let gatewayRunId: string | undefined;
+    try {
+      return await tailScope.use(async tail => {
+        const tailGate = tail.asGate();
+      const createdProposals: RevisionProposal[] = [];
+      const createdExecApprovals: GatewayExecApproval[] = [];
+      let savedExecApprovals: GatewayExecApproval[] | undefined;
+      let assistantReply = "";
+      let turnFinalStatus: "completed" | "stopped" | "failed" = "completed";
+      let gatewayRunId: string | undefined;
 
-    const bridge = getHostGatewayBridge();
-
-    // PATH A: Real OpenClaw Gateway v4 WebSocket RPC via @openclaw/gateway-client
-    if (connection && transportMode === "gateway-ws") {
-      if (!bridge) {
-        assistantReply =
-          "Gateway WebSocket URL is configured, but the host Node bridge (`openclawBridge()`) is not mounted in this profile.";
-        turnFinalStatus = "failed";
-      } else {
-        const preSendAudience = await readLiveAudience();
-        const priorContext = switchedAgentSession
-          ? formatPriorConversationContext(targetThread.messages)
-          : "";
-        const gwResult = await bridge.sendTurn({
-          connection,
-          conversationId: targetConvId,
-          ownerUserId: preSendAudience.ownerUserId,
-          visibility: preSendAudience.visibility,
-          resolveLatestAudience: readLiveAudience,
-          messageId: assistantMsgId,
-          sessionKey,
-          prompt,
-          systemContext: `${catalogDigest}${proposalInstruction}${priorContext}`,
-          steer: action === "steer_turn",
-          callerIsAdmin: role >= ADMIN,
-          expectedRunId: targetThread.activeRunId,
-          onDeviceCredentialsUpdated: patch =>
-            persistIssuedDeviceCredentials(ctx, connection!.gatewayUrl, patch),
-        });
-
-        gatewayRunId = gwResult.runId;
-        for (const gwTool of gwResult.toolCalls) {
-          toolCalls.push(gwTool);
-        }
-        for (const gwApproval of gwResult.approvals) {
-          createdExecApprovals.push(gwApproval);
-        }
-        if (createdExecApprovals.length > 0) {
-          await upsertPersistedExecApprovals(ctx, createdExecApprovals);
-        }
-
-        if (!gwResult.ok && gwResult.status === "failed") {
+      // PATH A: Real OpenClaw Gateway v4 WebSocket RPC via @openclaw/gateway-client
+      if (connection && transportMode === "gateway-ws") {
+        if (!bridge) {
+          assistantReply =
+            "Gateway WebSocket URL is configured, but the host Node bridge (`openclawBridge()`) is not mounted in this profile.";
           turnFinalStatus = "failed";
-          const partialPrefix = gwResult.replyText.trim()
-            ? `${gwResult.replyText.trim()}\n\n---\n`
-            : "";
-          assistantReply = `${partialPrefix}**OpenClaw Gateway Error:** ${gwResult.errorMessage ?? "Connection failed."}\n\nOpen **Gateway & Pairing** in the bottom-left sidebar to verify your Gateway WebSocket endpoint (\`ws://127.0.0.1:18789\` / \`ws://127.0.0.1:19301\` or \`wss://...\`) and token/device pairing.`;
         } else {
-          turnFinalStatus = gwResult.status;
-          if (action === "steer_turn" && !gwResult.replyText) {
-            assistantReply = `Queued live mid-run steer onto Gateway session \`${sessionKey}\`.`;
-          } else if (authorityMode === "propose_with_approval") {
-            const parsed = parseGatewayAgentProposals(
-              gwResult.replyText,
-              gatheredEntries,
-              targetConvId,
-              agentId,
-              gatewayRunId,
-            );
-            assistantReply = parsed.cleanedText;
-            for (const p of parsed.proposals) {
-              const targetEntry = gatheredEntries.find(
-                e => e.collection === p.collection && e.id === p.entryId,
-              );
-              if (canCollectionStageDraft(collections, p.collection, targetEntry?.status ?? "published")) {
-                createdProposals.push(p);
-              }
-            }
-          } else {
-            assistantReply = gwResult.replyText;
-          }
-        }
-      }
-    } else if (connection && transportMode === "live-gateway") {
-      // PATH B1: Administrator-authenticated OpenClaw HTTP(S) `/v1/chat/completions` endpoint
-      const httpResult = await tryExternalHttpGatewayTurn(ctx, connection, prompt, {
-        userRole: role,
-        fromPlaygroundEnv: connState.fromPlaygroundEnv,
-        sessionKey,
-        priorMessages: targetThread.messages,
-        systemContext: `${catalogDigest}${proposalInstruction}`,
-        extraEnv,
-      });
-
-      if (!httpResult.ok || !httpResult.replyText) {
-        turnFinalStatus = "failed";
-        assistantReply = `**OpenClaw Gateway Error:** ${httpResult.errorMessage ?? "HTTP Gateway request failed."}\n\nOpen **Gateway & Pairing** in the bottom-left sidebar to verify your Gateway endpoint and token.`;
-      } else if (authorityMode === "propose_with_approval") {
-        const parsed = parseGatewayAgentProposals(
-          httpResult.replyText,
-          gatheredEntries,
-          targetConvId,
-          agentId,
-          undefined,
-        );
-        assistantReply = parsed.cleanedText;
-        for (const p of parsed.proposals) {
-          const targetEntry = gatheredEntries.find(
-            e => e.collection === p.collection && e.id === p.entryId,
-          );
-          if (canCollectionStageDraft(collections, p.collection, targetEntry?.status ?? "published")) {
-            createdProposals.push(p);
-          }
-        }
-      } else {
-        assistantReply = httpResult.replyText;
-      }
-
-      if (assistantReply) {
-        const httpAudience = await readLiveAudience();
-        publishOpenClawEvent({
-          type: "assistant_delta",
-          conversationId: targetConvId,
-          messageId: assistantMsgId,
-          delta: assistantReply,
-          content: assistantReply,
-          timestamp: new Date().toISOString(),
-          ...httpAudience,
-        });
-      }
-    } else if (connection?.pairedAgentPoll && transportMode === "paired-agent") {
-      // PATH B2a: Paired external agent polling `/_emdash/api/plugins/dinkus-openclaw/pair`
-      const pairedSystemContext = `${catalogDigest}${proposalInstruction}${formatPriorConversationContext(targetThread.messages)}`;
-
-      if (action === "steer_turn") {
-        const steered = await steerPairedAgentTurn(ctx, targetConvId, prompt);
-        if (steered) {
-          const steerAck = `Queued mid-run steer onto active turn \`${steered.turnId}\` for @${agentId}.`;
-          const steerThreads = await mutateThreads(ctx, [targetConvId], current => {
-            const next = current.map(t => {
-              if (t.conversationId !== targetConvId) return t;
-              const messages = t.messages.map(m =>
-                m.messageId === assistantMsgId
-                  ? {
-                      ...m,
-                      content: steerAck,
-                      status: "completed" as const,
-                      toolCalls,
-                    }
-                  : m,
-              );
-              const stillStreaming = messages.some(m => m.status === "streaming");
-              return {
-                ...t,
-                sessionKey,
-                lastTurnSessionKey: sessionKey,
-                status: stillStreaming ? ("running" as const) : ("idle" as const),
-                ...(stillStreaming
-                  ? { activeRunId: steered.turnId, runPhase: "awaiting_paired_agent" }
-                  : { activeRunId: undefined, runPhase: undefined }),
-                updatedAt: new Date().toISOString(),
-                messages,
-              };
-            });
-            return { threads: next, result: next };
+          const preSendAudience = await readLiveAudienceFrom(tailGate);
+          const priorContext = switchedAgentSession
+            ? formatPriorConversationContext(targetThread.messages)
+            : "";
+          const gwResult = await bridge.sendTurn({
+            connection,
+            conversationId: targetConvId,
+            ownerUserId: preSendAudience.ownerUserId,
+            visibility: preSendAudience.visibility,
+            resolveLatestAudience: () => readLiveAudienceFrom(tailGate),
+            messageId: assistantMsgId,
+            sessionKey,
+            prompt,
+            systemContext: `${catalogDigest}${proposalInstruction}${priorContext}`,
+            steer: action === "steer_turn",
+            callerIsAdmin: isAdmin,
+            expectedRunId: targetThread.activeRunId,
+            onDeviceCredentialsUpdated: patch =>
+              persistIssuedDeviceCredentials(tailGate, connection!.gatewayUrl, patch, extraEnv),
           });
-          const steerAud = resolveThreadAudience(steerThreads, targetConvId, currentUserId);
-          const steerTs = new Date().toISOString();
+
+          gatewayRunId = gwResult.runId;
+          for (const gwTool of gwResult.toolCalls) {
+            toolCalls.push(gwTool);
+          }
+          for (const gwApproval of gwResult.approvals) {
+            createdExecApprovals.push(gwApproval);
+          }
+          if (createdExecApprovals.length > 0 && tailGate.canAfford(2)) {
+            savedExecApprovals = await upsertPersistedExecApprovals(
+              tailGate,
+              createdExecApprovals,
+            );
+          }
+
+          if (!gwResult.ok && gwResult.status === "failed") {
+            turnFinalStatus = "failed";
+            const partialPrefix = gwResult.replyText.trim()
+              ? `${gwResult.replyText.trim()}\n\n---\n`
+              : "";
+            assistantReply = `${partialPrefix}**OpenClaw Gateway Error:** ${gwResult.errorMessage ?? "Connection failed."}\n\nOpen **Gateway & Pairing** in the bottom-left sidebar to verify your Gateway WebSocket endpoint (\`ws://127.0.0.1:18789\` / \`ws://127.0.0.1:19301\` or \`wss://...\`) and token/device pairing.`;
+          } else {
+            turnFinalStatus = gwResult.status;
+            if (action === "steer_turn" && !gwResult.replyText) {
+              assistantReply = `Queued live mid-run steer onto Gateway session \`${sessionKey}\`.`;
+            } else if (authorityMode === "propose_with_approval") {
+              const parsed = parseGatewayAgentProposals(
+                gwResult.replyText,
+                gatheredEntries,
+                targetConvId,
+                agentId,
+                gatewayRunId,
+              );
+              assistantReply = parsed.cleanedText;
+              for (const p of parsed.proposals) {
+                const targetEntry = gatheredEntries.find(
+                  e => e.collection === p.collection && e.id === p.entryId,
+                );
+                if (canCollectionStageDraft(collections, p.collection, targetEntry?.status ?? "published")) {
+                  createdProposals.push(p);
+                }
+              }
+            } else {
+              assistantReply = gwResult.replyText;
+            }
+          }
+        }
+      } else if (connection && transportMode === "live-gateway") {
+        // PATH B1: Administrator-authenticated OpenClaw HTTP(S) `/v1/chat/completions` endpoint
+        const httpResult = await tryExternalHttpGatewayTurn(tailGate, connection, prompt, {
+          userRole: role,
+          fromPlaygroundEnv: connState.fromPlaygroundEnv,
+          sessionKey,
+          priorMessages: targetThread.messages,
+          systemContext: `${catalogDigest}${proposalInstruction}`,
+          extraEnv,
+        });
+
+        if (!httpResult.ok || !httpResult.replyText) {
+          turnFinalStatus = "failed";
+          assistantReply = `**OpenClaw Gateway Error:** ${httpResult.errorMessage ?? "HTTP Gateway request failed."}\n\nOpen **Gateway & Pairing** in the bottom-left sidebar to verify your Gateway endpoint and token.`;
+        } else if (authorityMode === "propose_with_approval") {
+          const parsed = parseGatewayAgentProposals(
+            httpResult.replyText,
+            gatheredEntries,
+            targetConvId,
+            agentId,
+            undefined,
+          );
+          assistantReply = parsed.cleanedText;
+          for (const p of parsed.proposals) {
+            const targetEntry = gatheredEntries.find(
+              e => e.collection === p.collection && e.id === p.entryId,
+            );
+            if (canCollectionStageDraft(collections, p.collection, targetEntry?.status ?? "published")) {
+              createdProposals.push(p);
+            }
+          }
+        } else {
+          assistantReply = httpResult.replyText;
+        }
+
+        if (assistantReply) {
+          const httpAudience = await readLiveAudienceFrom(tailGate);
           publishOpenClawEvent({
             type: "assistant_delta",
             conversationId: targetConvId,
             messageId: assistantMsgId,
-            delta: steerAck,
-            content: steerAck,
-            timestamp: steerTs,
-            ...steerAud,
+            delta: assistantReply,
+            content: assistantReply,
+            timestamp: new Date().toISOString(),
+            ...httpAudience,
           });
-          publishOpenClawEvent({
-            type: "workspace_sync",
-            conversationId: targetConvId,
-            reason: "turn_steered",
-            timestamp: steerTs,
-            ...steerAud,
+        }
+      } else if (connection?.pairedAgentPoll && transportMode === "paired-agent") {
+        // PATH B2a: Paired external agent polling `/_emdash/api/plugins/dinkus-openclaw/pair`
+        const pairedSystemContext = `${catalogDigest}${proposalInstruction}${formatPriorConversationContext(targetThread.messages)}`;
+
+        if (action === "steer_turn") {
+          const steered = await steerPairedAgentTurn(tailGate, targetConvId, prompt);
+          if (steered) {
+            const steerAck = `Queued mid-run steer onto active turn \`${steered.turnId}\` for @${agentId}.`;
+            const steerThreads = await mutateThreads(tailGate, [targetConvId], current => {
+              const next = current.map(t => {
+                if (t.conversationId !== targetConvId) return t;
+                const messages = t.messages.map(m =>
+                  m.messageId === assistantMsgId
+                    ? {
+                        ...m,
+                        content: steerAck,
+                        status: "completed" as const,
+                        toolCalls,
+                      }
+                    : m,
+                );
+                const stillStreaming = messages.some(m => m.status === "streaming");
+                return {
+                  ...t,
+                  sessionKey,
+                  lastTurnSessionKey: sessionKey,
+                  status: stillStreaming ? ("running" as const) : ("idle" as const),
+                  ...(stillStreaming
+                    ? { activeRunId: steered.turnId, runPhase: "awaiting_paired_agent" }
+                    : { activeRunId: undefined, runPhase: undefined }),
+                  updatedAt: new Date().toISOString(),
+                  messages,
+                };
+              });
+              return { threads: next, result: next };
+            });
+            const steerAud = resolveThreadAudience(steerThreads, targetConvId, currentUserId);
+            const steerTs = new Date().toISOString();
+            publishOpenClawEvent({
+              type: "assistant_delta",
+              conversationId: targetConvId,
+              messageId: assistantMsgId,
+              delta: steerAck,
+              content: steerAck,
+              timestamp: steerTs,
+              ...steerAud,
+            });
+            publishOpenClawEvent({
+              type: "workspace_sync",
+              conversationId: targetConvId,
+              reason: "turn_steered",
+              timestamp: steerTs,
+              ...steerAud,
+            });
+            return (await buildWorkspaceSnapshot(
+              tailGate,
+              route,
+              targetConvId,
+              boundEntry,
+              {
+                ...basePreloaded,
+                connState,
+                collections,
+                entriesByCollection,
+                threads: steerThreads,
+                ...(deferredQueryCollections.length > 0 ? { deferredQueryCollections } : {}),
+              },
+            )) as unknown as Record<string, unknown>;
+          }
+        }
+
+        const turnId = csprngId("turn_", 8);
+        const liveAud = await readLiveAudienceFrom(tailGate);
+        const enqueueRes = await enqueuePairedAgentTurn(tailGate, {
+          turnId,
+          conversationId: targetConvId,
+          assistantMessageId: assistantMsgId,
+          sessionKey,
+          agentId,
+          ownerUserId: liveAud.ownerUserId,
+          visibility: liveAud.visibility,
+          requestedByUserId: currentUserId,
+          requestedByRole: role,
+          prompt,
+          systemContext: pairedSystemContext,
+          gatheredSnapshot: gatheredEntries.slice(0, 24),
+          status: "running",
+          lastUpdate: `Waiting for paired agent @${agentId} to poll and complete turn.`,
+          createdAt: now,
+        });
+
+        let finalThreads: ConversationThread[] | undefined;
+        if (!enqueueRes.queued) {
+          turnFinalStatus = "failed";
+          assistantReply =
+            enqueueRes.error ?? "Could not queue turn for the paired OpenClaw agent.";
+        } else {
+          const queuedOutcome = await mutateThreads(tailGate, [targetConvId], current => {
+            let stoppedDuringSetup = false;
+            const next = current.map(t => {
+              if (t.conversationId !== targetConvId) return t;
+              const placeholder = t.messages.find(m => m.messageId === assistantMsgId);
+              if (t.status === "stopped" || placeholder?.status === "stopped") {
+                stoppedDuringSetup = true;
+                return t;
+              }
+              return {
+                ...t,
+                sessionKey,
+                lastTurnSessionKey: sessionKey,
+                status: "running" as const,
+                activeRunId: turnId,
+                runPhase: "awaiting_paired_agent",
+                updatedAt: new Date().toISOString(),
+                messages: t.messages.map(m =>
+                  m.messageId === assistantMsgId
+                    ? {
+                        ...m,
+                        runId: turnId,
+                        toolCalls,
+                      }
+                    : m,
+                ),
+              };
+            });
+            return { threads: next, result: { stoppedDuringSetup, threads: next } };
           });
+          finalThreads = queuedOutcome.threads;
+
+          if (queuedOutcome.stoppedDuringSetup) {
+            await stopPairedAgentTurns(tailGate, targetConvId);
+          } else {
+            const queuedAud = resolveThreadAudience(
+              queuedOutcome.threads,
+              targetConvId,
+              currentUserId,
+            );
+            publishOpenClawEvent({
+              type: "workspace_sync",
+              conversationId: targetConvId,
+              reason: "paired_turn_queued",
+              timestamp: new Date().toISOString(),
+              ...queuedAud,
+            });
+          }
+
           return (await buildWorkspaceSnapshot(
+            tailGate,
             route,
-            ctx,
             targetConvId,
             boundEntry,
+            {
+              ...basePreloaded,
+              connState,
+              collections,
+              entriesByCollection,
+              threads: finalThreads,
+              ...(deferredQueryCollections.length > 0 ? { deferredQueryCollections } : {}),
+            },
           )) as unknown as Record<string, unknown>;
         }
-      }
-
-      const turnId = csprngId("turn_", 8);
-      const liveAud = await readLiveAudience();
-      const enqueueRes = await enqueuePairedAgentTurn(ctx, {
-        turnId,
-        conversationId: targetConvId,
-        assistantMessageId: assistantMsgId,
-        sessionKey,
-        agentId,
-        ownerUserId: liveAud.ownerUserId,
-        visibility: liveAud.visibility,
-        requestedByUserId: currentUserId,
-        requestedByRole: role,
-        prompt,
-        systemContext: pairedSystemContext,
-        gatheredSnapshot: gatheredEntries.slice(0, 24),
-        status: "running",
-        lastUpdate: `Waiting for paired agent @${agentId} to poll and complete turn.`,
-        createdAt: now,
-      });
-
-      if (!enqueueRes.queued) {
-        turnFinalStatus = "failed";
-        assistantReply =
-          enqueueRes.error ?? "Could not queue turn for the paired OpenClaw agent.";
       } else {
-        const queuedOutcome = await mutateThreads(ctx, [targetConvId], current => {
-          let stoppedDuringSetup = false;
-          const next = current.map(t => {
-            if (t.conversationId !== targetConvId) return t;
-            const placeholder = t.messages.find(m => m.messageId === assistantMsgId);
-            if (t.status === "stopped" || placeholder?.status === "stopped") {
-              stoppedDuringSetup = true;
-              return t;
-            }
-            return {
-              ...t,
-              sessionKey,
-              lastTurnSessionKey: sessionKey,
-              status: "running" as const,
-              activeRunId: turnId,
-              runPhase: "awaiting_paired_agent",
-              updatedAt: new Date().toISOString(),
-              messages: t.messages.map(m =>
-                m.messageId === assistantMsgId
-                  ? {
-                      ...m,
-                      runId: turnId,
-                      toolCalls,
-                    }
-                  : m,
-              ),
-            };
-          });
-          return { threads: next, result: { stoppedDuringSetup, threads: next } };
-        });
-
-        if (queuedOutcome.stoppedDuringSetup) {
-          await stopPairedAgentTurns(ctx, targetConvId);
-        } else {
-          const queuedAud = resolveThreadAudience(
-            queuedOutcome.threads,
-            targetConvId,
-            currentUserId,
+        // PATH B2b: Built-in EmDash Store Inspector (local preview before pairing)
+        const isMutationIntent =
+          /^\/propose\b/i.test(prompt) ||
+          /\b(update|edit|change|rewrite|improve|tighten|draft|propose|rename|description|excerpt|copy|headline|tagline)\b/i.test(
+            prompt,
           );
+
+        let matchedEntry: CatalogEntrySummary | undefined = effectiveBound
+          ? gatheredEntries.find(
+              e => e.collection === effectiveBound.collection && e.id === effectiveBound.entryId,
+            )
+          : undefined;
+        if (!matchedEntry && gatheredEntries.length > 0) {
+          const lowerPrompt = prompt.toLowerCase();
+          matchedEntry =
+            gatheredEntries.find(
+              e =>
+                lowerPrompt.includes(e.title.toLowerCase()) ||
+                lowerPrompt.includes(e.slug.toLowerCase()),
+            ) ?? gatheredEntries[0];
+        }
+
+        if (matchedEntry && authorityMode === "propose_with_approval" && isMutationIntent) {
+          const rawMatched = rawItemsByEntryKey.get(`${matchedEntry.collection}:${matchedEntry.id}`);
+          if (
+            rawMatched &&
+            typeof rawMatched.draftRevisionId === "string" &&
+            rawMatched.draftRevisionId &&
+            rawMatched.draftRevisionId !== rawMatched.liveRevisionId &&
+            tailGate.canAfford(1)
+          ) {
+            const hydratedRaw = await hydratePendingDraftRevision(
+              tailGate,
+              matchedEntry.collection,
+              rawMatched,
+            );
+            matchedEntry = summarizeItem(matchedEntry.collection, hydratedRaw);
+          }
+        }
+
+        const canStageMatchedDraft = matchedEntry
+          ? canCollectionStageDraft(collections, matchedEntry.collection, matchedEntry.status)
+          : true;
+
+        if (
+          isMutationIntent &&
+          matchedEntry &&
+          authorityMode === "propose_with_approval" &&
+          canStageMatchedDraft
+        ) {
+          const cleanPrompt = prompt.replace(/^\/propose\s*/i, "").trim() || "Refine copy";
+          const proposal = buildSmartFieldProposal(
+            matchedEntry,
+            cleanPrompt,
+            targetConvId,
+            agentId,
+          );
+          if (proposal) {
+            createdProposals.push(proposal);
+          }
+        }
+
+        if (isMutationIntent && authorityMode === "read_only") {
+          assistantReply = [
+            `I inspected **${matchedEntry?.title ?? "your store content"}**, but \`@${agentId}\` is currently in **Read-Only** authority mode.`,
+            ``,
+            `Switch authority to **Read + Propose (\`propose_with_approval\`)** in the composer bar or **Customizations** to queue a revision-fenced EmDash draft card — I never write directly to your database without your approval.`,
+          ].join("\n");
+        } else if (
+          isMutationIntent &&
+          matchedEntry &&
+          authorityMode === "propose_with_approval" &&
+          !canStageMatchedDraft
+        ) {
+          assistantReply = [
+            `I inspected **${matchedEntry.title}** (\`${matchedEntry.collection}/${matchedEntry.slug}\`), which is currently \`${matchedEntry.status}\`.`,
+            ``,
+            `Collection \`${matchedEntry.collection}\` does not have \`revisions\` enabled, so staging a draft save would modify live content immediately. Enable \`revisions\` on \`${matchedEntry.collection}\` or edit this entry directly in EmDash Admin.`,
+          ].join("\n");
+        } else if (createdProposals.length > 0 && matchedEntry) {
+          const prop = createdProposals[0]!;
+          assistantReply = [
+            `Prepared a revision-guarded draft proposal (\`rev #${prop.revisionNumber}\`) for **${matchedEntry.title}** (\`${matchedEntry.collection}/${matchedEntry.slug}\`).`,
+            ``,
+            `- **Target fields:** ${prop.diffs.map(d => `\`${d.field}\``).join(", ")}`,
+            `- **Concurrency fence:** Bound to saved EmDash \`_rev\` — if another editor saves first, EmDash will surface a conflict instead of overwriting their work.`,
+            ``,
+            `Review the diff card below (or inspect it in **Overview → Review Proposals**) and click **Approve & Save Draft** when ready.`,
+          ].join("\n");
+        } else if (gatheredEntries.length > 0) {
+          const byCollection = slugsToQuery
+            .filter(slug => !deferredQueryCollections.includes(slug))
+            .map(slug => {
+              const col = collections.find(c => c.slug === slug);
+              const items = gatheredEntries.filter(e => e.collection === slug);
+              if (items.length === 0) return `### ${col?.label ?? slug} (\`0\`)\n_No entries yet._`;
+              return [
+                `### ${col?.label ?? slug} (\`${items.length}\`)`,
+                ...items.map(
+                  item =>
+                    `- **${item.title}** (\`/${item.collection}/${item.slug}\`) — \`${item.status}\`${item.priceSummary ? ` · **${item.priceSummary}**` : ""}${item.excerpt ? `\n  ${item.excerpt}` : ""}`,
+                ),
+              ].join("\n");
+            })
+            .join("\n\n");
+
+          assistantReply = [
+            `Yes — I have live \`content:read\` access to **${enabledSlugs.length}** collection${enabledSlugs.length === 1 ? "" : "s"} (${enabledSlugs.map(s => `\`${s}\``).join(", ")}). Here is what is currently in your store:`,
+            ``,
+            byCollection,
+            ``,
+            authorityMode === "propose_with_approval"
+              ? `Ask me to refine any entry's copy, excerpt, or title (or type \`/propose\`) and I'll stage a revision-guarded draft card for your approval.`
+              : `Currently in **Read-Only** mode — switch to **Read + Propose** in the toolbar below whenever you want me to stage draft edits.`,
+          ].join("\n");
+        } else {
+          assistantReply = [
+            `Connected to collections ${enabledSlugs.map(s => `\`${s}\``).join(", ")}, which currently have **0 entries**.`,
+            ``,
+            `Create a first entry in EmDash Admin or enable additional collections under **Customizations** in the left sidebar.`,
+          ].join("\n");
+        }
+
+        const streamAudience = await readLiveAudienceFrom(tailGate);
+        const chunks = assistantReply.match(/.{1,80}(\s|$)/gs) ?? [assistantReply];
+        let acc = "";
+        for (const chunk of chunks) {
+          acc += chunk;
           publishOpenClawEvent({
-            type: "workspace_sync",
+            type: "assistant_delta",
             conversationId: targetConvId,
-            reason: "paired_turn_queued",
+            messageId: assistantMsgId,
+            delta: chunk,
+            content: acc,
             timestamp: new Date().toISOString(),
-            ...queuedAud,
+            ...streamAudience,
           });
         }
-
-        return (await buildWorkspaceSnapshot(
-          route,
-          ctx,
-          targetConvId,
-          boundEntry,
-        )) as unknown as Record<string, unknown>;
-      }
-    } else {
-      // PATH B2b: Built-in EmDash Store Inspector (local preview before pairing)
-      const isMutationIntent =
-        /^\/propose\b/i.test(prompt) ||
-        /\b(update|edit|change|rewrite|improve|tighten|draft|propose|rename|description|excerpt|copy|headline|tagline)\b/i.test(
-          prompt,
-        );
-
-      let matchedEntry: CatalogEntrySummary | undefined = effectiveBound
-        ? gatheredEntries.find(
-            e => e.collection === effectiveBound.collection && e.id === effectiveBound.entryId,
-          )
-        : undefined;
-      if (!matchedEntry && gatheredEntries.length > 0) {
-        const lowerPrompt = prompt.toLowerCase();
-        matchedEntry =
-          gatheredEntries.find(
-            e =>
-              lowerPrompt.includes(e.title.toLowerCase()) ||
-              lowerPrompt.includes(e.slug.toLowerCase()),
-          ) ?? gatheredEntries[0];
       }
 
-      const canStageMatchedDraft = matchedEntry
-        ? canCollectionStageDraft(collections, matchedEntry.collection, matchedEntry.status)
-        : true;
-
-      if (
-        isMutationIntent &&
-        matchedEntry &&
-        authorityMode === "propose_with_approval" &&
-        canStageMatchedDraft
+      const mandatoryFinishReserve = (createdProposals.length > 0 ? 2 : 0) + 2 + snapshotTailReserve;
+      for (
+        let i = 0;
+        i < createdProposals.length && i < MAX_PROPOSALS_VERIFIED_PER_TURN;
+        i++
       ) {
-        const cleanPrompt = prompt.replace(/^\/propose\s*/i, "").trim() || "Refine copy";
-        const proposal = buildSmartFieldProposal(
-          matchedEntry,
-          cleanPrompt,
-          targetConvId,
-          agentId,
-        );
-        if (proposal) {
-          createdProposals.push(proposal);
+        if (!tailGate.canAfford(mandatoryFinishReserve + 2)) {
+          break;
+        }
+        const check = await doesStoredEntryMatchProposalBase(tailGate, createdProposals[i]!);
+        if (check.checked && !check.matches) {
+          createdProposals[i] = {
+            ...createdProposals[i]!,
+            status: "conflict",
+            conflictRev: check.item?._rev,
+            errorMessage:
+              "Entry changed while the agent turn was running. Rebase or regenerate before saving.",
+            updatedAt: new Date().toISOString(),
+          };
         }
       }
 
-      if (isMutationIntent && authorityMode === "read_only") {
-        assistantReply = [
-          `I inspected **${matchedEntry?.title ?? "your store content"}**, but \`@${agentId}\` is currently in **Read-Only** authority mode.`,
-          ``,
-          `Switch authority to **Read + Propose (\`propose_with_approval\`)** in the composer bar or **Customizations** to queue a revision-fenced EmDash draft card — I never write directly to your database without your approval.`,
-        ].join("\n");
-      } else if (
-        isMutationIntent &&
-        matchedEntry &&
-        authorityMode === "propose_with_approval" &&
-        !canStageMatchedDraft
-      ) {
-        assistantReply = [
-          `I inspected **${matchedEntry.title}** (\`${matchedEntry.collection}/${matchedEntry.slug}\`), which is currently \`${matchedEntry.status}\`.`,
-          ``,
-          `Collection \`${matchedEntry.collection}\` does not have \`revisions\` enabled, so staging a draft save would modify live content immediately. Enable \`revisions\` on \`${matchedEntry.collection}\` or edit this entry directly in EmDash Admin.`,
-        ].join("\n");
-      } else if (createdProposals.length > 0 && matchedEntry) {
-        const prop = createdProposals[0]!;
-        assistantReply = [
-          `Prepared a revision-guarded draft proposal (\`rev #${prop.revisionNumber}\`) for **${matchedEntry.title}** (\`${matchedEntry.collection}/${matchedEntry.slug}\`).`,
-          ``,
-          `- **Target fields:** ${prop.diffs.map(d => `\`${d.field}\``).join(", ")}`,
-          `- **Concurrency fence:** Bound to saved EmDash \`_rev\` — if another editor saves first, EmDash will surface a conflict instead of overwriting their work.`,
-          ``,
-          `Review the diff card below (or inspect it in **Overview → Review Proposals**) and click **Approve & Save Draft** when ready.`,
-        ].join("\n");
-      } else if (gatheredEntries.length > 0) {
-        const byCollection = slugsToQuery
-          .map(slug => {
-            const col = collections.find(c => c.slug === slug);
-            const items = gatheredEntries.filter(e => e.collection === slug);
-            if (items.length === 0) return `### ${col?.label ?? slug} (\`0\`)\n_No entries yet._`;
-            return [
-              `### ${col?.label ?? slug} (\`${items.length}\`)`,
-              ...items.map(
-                item =>
-                  `- **${item.title}** (\`/${item.collection}/${item.slug}\`) — \`${item.status}\`${item.priceSummary ? ` · **${item.priceSummary}**` : ""}${item.excerpt ? `\n  ${item.excerpt}` : ""}`,
-              ),
-            ].join("\n");
-          })
-          .join("\n\n");
+      const assistantMsg: ChatTurnMessage = {
+        messageId: assistantMsgId,
+        runId: gatewayRunId,
+        role: "assistant",
+        content: assistantReply,
+        createdAt: new Date().toISOString(),
+        status: turnFinalStatus,
+        toolCalls,
+        proposalIds: createdProposals.map(p => p.proposalId),
+        execApprovalIds: createdExecApprovals.map(a => a.approvalId),
+      };
 
-        assistantReply = [
-          `Yes — I have live \`content:read\` access to **${enabledSlugs.length}** collection${enabledSlugs.length === 1 ? "" : "s"} (${enabledSlugs.map(s => `\`${s}\``).join(", ")}). Here is what is currently in your store:`,
-          ``,
-          byCollection,
-          ``,
-          authorityMode === "propose_with_approval"
-            ? `Ask me to refine any entry's copy, excerpt, or title (or type \`/propose\`) and I'll stage a revision-guarded draft card for your approval.`
-            : `Currently in **Read-Only** mode — switch to **Read + Propose** in the toolbar below whenever you want me to stage draft edits.`,
-        ].join("\n");
-      } else {
-        assistantReply = [
-          `Connected to collections ${enabledSlugs.map(s => `\`${s}\``).join(", ")}, which currently have **0 entries**.`,
-          ``,
-          `Create a first entry in EmDash Admin or enable additional collections under **Customizations** in the left sidebar.`,
-        ].join("\n");
-      }
-
-      const streamAudience = await readLiveAudience();
-      const chunks = assistantReply.match(/.{1,80}(\s|$)/gs) ?? [assistantReply];
-      let acc = "";
-      for (const chunk of chunks) {
-        acc += chunk;
-        publishOpenClawEvent({
-          type: "assistant_delta",
-          conversationId: targetConvId,
-          messageId: assistantMsgId,
-          delta: chunk,
-          content: acc,
-          timestamp: new Date().toISOString(),
-          ...streamAudience,
+      let savedProposalsList: RevisionProposal[] | undefined;
+      if (createdProposals.length > 0) {
+        await withOpenClawStorageLock("proposals", async () => {
+          const fresh = tailGate.ctx.kv
+            ? normalizeV2Proposals(await tailGate.ctx.kv.get("revision_proposals_v2"))
+            : [];
+          const next = retainRevisionProposals([...createdProposals, ...fresh]);
+          await saveRevisionProposals(tailGate, next);
+          savedProposalsList = next;
         });
       }
-    }
 
-    for (let i = 0; i < createdProposals.length; i++) {
-      const check = await doesStoredEntryMatchProposalBase(ctx, createdProposals[i]!);
-      if (check.checked && !check.matches) {
-        createdProposals[i] = {
-          ...createdProposals[i]!,
-          status: "conflict",
-          conflictRev: check.item?._rev,
-          errorMessage:
-            "Entry changed while the agent turn was running. Rebase or regenerate before saving.",
-          updatedAt: new Date().toISOString(),
-        };
-      }
-    }
+      const postTurnAgentId = agentId;
 
-    const assistantMsg: ChatTurnMessage = {
-      messageId: assistantMsgId,
-      runId: gatewayRunId,
-      role: "assistant",
-      content: assistantReply,
-      createdAt: new Date().toISOString(),
-      status: turnFinalStatus,
-      toolCalls,
-      proposalIds: createdProposals.map(p => p.proposalId),
-      execApprovalIds: createdExecApprovals.map(a => a.approvalId),
-    };
-
-    if (createdProposals.length > 0) {
-      await loadRevisionProposals(ctx);
-      await withOpenClawStorageLock("proposals", async () => {
-        const fresh = ctx.kv
-          ? normalizeV2Proposals(await ctx.kv.get("revision_proposals_v2"))
-          : [];
-        await saveRevisionProposals(ctx, [...createdProposals, ...fresh]);
-      });
-    }
-
-    const latestPostTurnConn = await readConnectionSettings(ctx, extraEnv);
-    const postTurnAgentId = latestPostTurnConn?.agentId ?? agentId;
-
-    const updatedThreads = await mutateThreads(ctx, [targetConvId], current => {
-      const hasTarget = current.some(t => t.conversationId === targetConvId);
-      const source = hasTarget ? current : [{ ...targetThread, messages: [userMsg] }, ...current];
-      const next = source.map(t => {
-        if (t.conversationId !== targetConvId) return t;
-        const hasPlaceholder = t.messages.some(m => m.messageId === assistantMsgId);
-        const mergedAssistant: ChatTurnMessage =
-          t.status === "stopped" && turnFinalStatus === "completed" && !assistantReply
-            ? { ...assistantMsg, status: "stopped" }
-            : assistantMsg;
-        const nextMessages = hasPlaceholder
-          ? t.messages.map(m => (m.messageId === assistantMsgId ? mergedAssistant : m))
-          : [...t.messages, userMsg, mergedAssistant];
-        const stillStreaming = nextMessages.some(m => m.status === "streaming");
-        const nextStatus = stillStreaming
-          ? ("running" as const)
-          : turnFinalStatus === "failed"
-            ? ("failed" as const)
-            : turnFinalStatus === "stopped" || t.status === "stopped"
-              ? ("stopped" as const)
-              : ("idle" as const);
-        const withTurnBinding: ConversationThread = {
-          ...t,
-          sessionKey,
-          ...(turnFinalStatus !== "failed" ? { lastTurnSessionKey: sessionKey } : {}),
-          status: nextStatus,
-          ...(stillStreaming ? {} : { activeRunId: undefined, runPhase: undefined }),
-          updatedAt: new Date().toISOString(),
-          messages: nextMessages,
-        };
-        return stillStreaming
-          ? withTurnBinding
-          : bindThreadToAgentSession(withTurnBinding, postTurnAgentId, undefined, visitorHash);
-      });
-      return { threads: next, result: next };
-    });
-
-    const finalAudience = resolveThreadAudience(updatedThreads, targetConvId, currentUserId);
-
-    if (createdProposals.length > 0) {
-      for (const proposal of createdProposals) {
-        publishOpenClawEvent({
-          type: "proposal_updated",
-          proposal,
-          timestamp: new Date().toISOString(),
-          ...finalAudience,
+      const endThreadsGate = evictionEndTail ? evictionEndTail.asGate() : tailGate;
+      const updatedThreads = await mutateThreads(endThreadsGate, [targetConvId], (current, _prot, canEvict) => {
+        const hasTarget = current.some(t => t.conversationId === targetConvId);
+        const source = hasTarget ? current : [{ ...targetThread, messages: [userMsg] }, ...current];
+        const next = source.map(t => {
+          if (t.conversationId !== targetConvId) return t;
+          const hasPlaceholder = t.messages.some(m => m.messageId === assistantMsgId);
+          const mergedAssistant: ChatTurnMessage =
+            t.status === "stopped" && turnFinalStatus === "completed" && !assistantReply
+              ? { ...assistantMsg, status: "stopped" }
+              : assistantMsg;
+          const nextMessages = hasPlaceholder
+            ? t.messages.map(m => (m.messageId === assistantMsgId ? mergedAssistant : m))
+            : [...t.messages, userMsg, mergedAssistant];
+          const stillStreaming = nextMessages.some(m => m.status === "streaming");
+          const nextStatus = stillStreaming
+            ? ("running" as const)
+            : turnFinalStatus === "failed"
+              ? ("failed" as const)
+              : turnFinalStatus === "stopped" || t.status === "stopped"
+                ? ("stopped" as const)
+                : ("idle" as const);
+          const withTurnBinding: ConversationThread = {
+            ...t,
+            sessionKey,
+            ...(turnFinalStatus !== "failed" ? { lastTurnSessionKey: sessionKey } : {}),
+            status: nextStatus,
+            ...(stillStreaming ? {} : { activeRunId: undefined, runPhase: undefined }),
+            updatedAt: new Date().toISOString(),
+            messages: nextMessages,
+          };
+          return stillStreaming
+            ? withTurnBinding
+            : bindThreadToAgentSession(withTurnBinding, postTurnAgentId, undefined, visitorHash);
         });
+        const retained = canEvict ? retainThreads(next, [targetConvId, ..._prot]) : next;
+        return { threads: retained, result: retained };
+      });
+
+      const finalAudience = resolveThreadAudience(updatedThreads, targetConvId, currentUserId);
+
+      if (createdProposals.length > 0) {
+        for (const proposal of createdProposals) {
+          publishOpenClawEvent({
+            type: "proposal_updated",
+            proposal,
+            timestamp: new Date().toISOString(),
+            ...finalAudience,
+          });
+        }
       }
-    }
 
-    publishOpenClawEvent({
-      type: "workspace_sync",
-      conversationId: targetConvId,
-      reason: "turn_completed",
-      timestamp: new Date().toISOString(),
-      ...finalAudience,
+      publishOpenClawEvent({
+        type: "workspace_sync",
+        conversationId: targetConvId,
+        reason: "turn_completed",
+        timestamp: new Date().toISOString(),
+        ...finalAudience,
+      });
+
+      return (await buildWorkspaceSnapshot(
+        tailGate,
+        route,
+        targetConvId,
+        boundEntry,
+        {
+          ...basePreloaded,
+          connState,
+          collections,
+          entriesByCollection,
+          threads: updatedThreads,
+          ...(savedProposalsList ? { proposals: savedProposalsList } : {}),
+          ...(savedExecApprovals ? { execApprovals: savedExecApprovals } : {}),
+          ...(deferredQueryCollections.length > 0 ? { deferredQueryCollections } : {}),
+        },
+      )) as unknown as Record<string, unknown>;
     });
-
-    return (await buildWorkspaceSnapshot(
-      route,
-      ctx,
-      targetConvId,
-      boundEntry,
-    )) as unknown as Record<string, unknown>;
+    } finally {
+      evictionEndTail?.release();
+    }
   }
 
   return (await buildWorkspaceSnapshot(
+    gate,
     route,
-    ctx,
     preferredConversationId,
     boundEntry,
+    basePreloaded,
   )) as unknown as Record<string, unknown>;
 }
