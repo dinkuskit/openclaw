@@ -1,6 +1,11 @@
 import type { Block, BlockResponse, FormField } from "@emdash-cms/blocks/server";
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import {
+  createBridgeBudgetGate,
+  rethrowIfBudgetExhausted,
+  type BridgeBudgetGate,
+} from "./bridge-budget.js";
+import {
   cancelAllPairedAgentTurns,
   completePairedAgentTurn,
   pollPairedAgentTurn,
@@ -136,10 +141,10 @@ const fields = (...pairs: [string, string][]): Block => ({
 });
 
 async function discoverSiteCollections(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
 ): Promise<Array<{ slug: string; label: string }>> {
   try {
-    const schemaApi = (ctx as unknown as {
+    const schemaApi = (gate.ctx as unknown as {
       schema?: { listCollections?: () => Promise<Array<{ slug: string; label?: string; name?: string }>> };
     }).schema;
     if (schemaApi?.listCollections) {
@@ -151,7 +156,8 @@ async function discoverSiteCollections(
         }));
       }
     }
-  } catch {
+  } catch (err) {
+    rethrowIfBudgetExhausted(err);
     // Fall back to default CMS collections when schema list is unavailable.
   }
   return [
@@ -161,8 +167,9 @@ async function discoverSiteCollections(
 }
 
 async function loadConnectionState(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   extraEnv?: Record<string, unknown>,
+  preloadedCollections?: Array<{ slug: string; label: string }>,
 ): Promise<{
   connection: OpenClawConnection | null;
   error?: string;
@@ -176,7 +183,7 @@ async function loadConnectionState(
     }
     const fallbackSlugs = playgroundCfg.enabledCollections
       ? playgroundCfg.enabledCollections
-      : (await discoverSiteCollections(ctx)).map(c => c.slug);
+      : (preloadedCollections ?? (await discoverSiteCollections(gate))).map(c => c.slug);
     return resolvePlaygroundConnection(fallbackSlugs, extraEnv);
   };
 
@@ -194,8 +201,9 @@ async function loadConnectionState(
   let raw: unknown;
   let readError: string | undefined;
   try {
-    raw = await ctx.settings.get("connection");
-  } catch {
+    raw = await gate.ctx.settings.get("connection");
+  } catch (err) {
+    rethrowIfBudgetExhausted(err);
     readError =
       "Stored OpenClaw credentials could not be read (check EMDASH_ENCRYPTION_KEY or storage health). Existing encrypted settings were preserved.";
   }
@@ -284,24 +292,24 @@ async function loadConnectionState(
 }
 
 async function loadConnection(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   extraEnv?: Record<string, unknown>,
 ): Promise<OpenClawConnection | null> {
-  return (await loadConnectionState(ctx, extraEnv)).connection;
+  return (await loadConnectionState(gate, extraEnv)).connection;
 }
 
-async function loadProposals(ctx: PluginContext): Promise<PendingProposal[]> {
-  if (!ctx.kv) return [];
-  const raw = await ctx.kv.get("pending_proposals");
+async function loadProposals(gate: BridgeBudgetGate): Promise<PendingProposal[]> {
+  if (!gate.ctx.kv) return [];
+  const raw = await gate.ctx.kv.get("pending_proposals");
   if (!Array.isArray(raw)) return [];
   return raw as PendingProposal[];
 }
 
 async function loadActiveTurn(
-  ctx: PluginContext,
+  gate: BridgeBudgetGate,
   viewerUserId: string,
 ): Promise<ActiveTurn | null> {
-  return (await pollPairedAgentTurn(ctx, viewerUserId)) as ActiveTurn | null;
+  return (await pollPairedAgentTurn(gate, viewerUserId)) as ActiveTurn | null;
 }
 
 export function buildAgentPairingCommand(siteOrigin: string, pairingCode: string): string {
@@ -906,28 +914,30 @@ function generatePairingCode(): string {
   return csprngToken("oc_pair_", 12);
 }
 
-async function loadOrCreatePairingCode(ctx: PluginContext): Promise<string> {
-  if (ctx.kv) {
-    const existing = await ctx.kv.get("pairing_code");
-    const expiresAt = await ctx.kv.get("pairing_code_expires_at");
+async function loadOrCreatePairingCode(gate: BridgeBudgetGate): Promise<string> {
+  if (gate.ctx.kv) {
+    const existing = await gate.ctx.kv.get("pairing_code");
+    const expiresAt = await gate.ctx.kv.get("pairing_code_expires_at");
     const validExpiry =
       typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt > Date.now();
     if (typeof existing === "string" && existing.startsWith("oc_pair_") && validExpiry) {
       return existing;
     }
     const fresh = generatePairingCode();
-    await ctx.kv.set("pairing_code", fresh);
-    await ctx.kv.set("pairing_code_expires_at", Date.now() + PAIRING_CODE_TTL_MS);
+    if (gate.canAfford(2)) {
+      await gate.ctx.kv.set("pairing_code", fresh);
+      await gate.ctx.kv.set("pairing_code_expires_at", Date.now() + PAIRING_CODE_TTL_MS);
+    }
     return fresh;
   }
   return generatePairingCode();
 }
 
-async function rotatePairingCode(ctx: PluginContext): Promise<string> {
+async function rotatePairingCode(gate: BridgeBudgetGate): Promise<string> {
   const fresh = generatePairingCode();
-  if (ctx.kv) {
-    await ctx.kv.set("pairing_code", fresh);
-    await ctx.kv.set("pairing_code_expires_at", Date.now() + PAIRING_CODE_TTL_MS);
+  if (gate.ctx.kv && gate.canAfford(2)) {
+    await gate.ctx.kv.set("pairing_code", fresh);
+    await gate.ctx.kv.set("pairing_code_expires_at", Date.now() + PAIRING_CODE_TTL_MS);
   }
   return fresh;
 }
@@ -935,6 +945,20 @@ async function rotatePairingCode(ctx: PluginContext): Promise<string> {
 export async function openclawAdmin(
   route: SandboxedRouteContext,
   ctx: PluginContext,
+): Promise<BlockResponse> {
+  const extraEnv = extractRouteRuntimeEnv(route) ?? extractRouteRuntimeEnv(ctx);
+  const gate = createBridgeBudgetGate(ctx, { label: "route:admin" });
+  try {
+    return await handleOpenclawAdmin(gate, route, extraEnv);
+  } finally {
+    gate.assertWithinBudget();
+  }
+}
+
+async function handleOpenclawAdmin(
+  gate: BridgeBudgetGate,
+  route: SandboxedRouteContext,
+  extraEnv?: Record<string, unknown>,
 ): Promise<BlockResponse> {
   const role = route.user?.role ?? 0;
   if (role < EDITOR) {
@@ -948,11 +972,10 @@ export async function openclawAdmin(
 
   const currentUserId = route.user?.id ?? "anonymous";
   const isAdmin = role >= ADMIN;
-  const extraEnv = extractRouteRuntimeEnv(route) ?? extractRouteRuntimeEnv(ctx);
   const playgroundLocked = isPlaygroundLocked(extraEnv);
-  const collections = await discoverSiteCollections(ctx);
+  const collections = await discoverSiteCollections(gate);
   const siteOrigin = resolveSiteOrigin(route);
-  const pairingCode = isAdmin && !playgroundLocked ? await loadOrCreatePairingCode(ctx) : "";
+  const pairingCode = isAdmin && !playgroundLocked ? await loadOrCreatePairingCode(gate) : "";
   const event = parseInteraction(route.input);
   if (!event) {
     return {
@@ -972,10 +995,10 @@ export async function openclawAdmin(
           event.action_id === "save_settings" ||
           event.action_id === "save_collections")))
   ) {
-    const lockedConnState = await loadConnectionState(ctx, extraEnv);
+    const lockedConnState = await loadConnectionState(gate, extraEnv, collections);
     if (lockedConnState.connection) {
-      const proposals = await loadProposals(ctx);
-      const activeTurn = await loadActiveTurn(ctx, currentUserId);
+      const proposals = await loadProposals(gate);
+      const activeTurn = await loadActiveTurn(gate, currentUserId);
       return workspacePage(
         lockedConnState.connection,
         collections,
@@ -994,7 +1017,7 @@ export async function openclawAdmin(
   }
 
   if (event.type === "block_action" && event.action_id === "rotate_pairing_code" && isAdmin) {
-    const rotated = await rotatePairingCode(ctx);
+    const rotated = await rotatePairingCode(gate);
     return setupPage(true, collections, siteOrigin, rotated, undefined, {
       type: "info",
       message: "Generated a fresh one-time OpenClaw pairing code.",
@@ -1067,20 +1090,20 @@ export async function openclawAdmin(
       ...(pairedAgentPoll ? { pairedAgentPoll: true } : {}),
       enabledCollections,
     };
-    const existing = await ctx.settings.getVersioned("connection");
-    await ctx.settings.compareAndSet(
+    const existing = await gate.ctx.settings.getVersioned("connection");
+    await gate.ctx.settings.compareAndSet(
       "connection",
       existing?.revision ?? null,
       JSON.stringify(nextConnection),
     );
     if (!pairedAgentPoll) {
       await cancelAllPairedAgentTurns(
-        ctx,
+        gate,
         "Gateway connection updated; pending paired-agent turn was cancelled.",
       );
     }
-    const proposals = await loadProposals(ctx);
-    const activeTurn = await loadActiveTurn(ctx, currentUserId);
+    const proposals = await loadProposals(gate);
+    const activeTurn = await loadActiveTurn(gate, currentUserId);
     return workspacePage(
       nextConnection,
       collections,
@@ -1095,7 +1118,7 @@ export async function openclawAdmin(
     );
   }
 
-  const connState = await loadConnectionState(ctx, extraEnv);
+  const connState = await loadConnectionState(gate, extraEnv, collections);
   const connection = connState.connection;
   if (!connection) {
     if (event.type === "block_action" && event.action_id === "check_pairing") {
@@ -1109,24 +1132,24 @@ export async function openclawAdmin(
 
   if (event.type === "block_action" && event.action_id === "disconnect" && isAdmin) {
     await cancelAllPairedAgentTurns(
-      ctx,
+      gate,
       "OpenClaw connection disconnected before paired agent completed the turn.",
     );
-    await ctx.settings.delete("connection");
-    const freshCode = await rotatePairingCode(ctx);
+    await gate.ctx.settings.delete("connection");
+    const freshCode = await rotatePairingCode(gate);
     return setupPage(true, collections, siteOrigin, freshCode);
   }
 
-  const proposals = await loadProposals(ctx);
-  let activeTurn = await loadActiveTurn(ctx, currentUserId);
+  const proposals = await loadProposals(gate);
+  let activeTurn = await loadActiveTurn(gate, currentUserId);
 
   if (event.type === "form_submit" && event.action_id === "save_collections" && isAdmin) {
     const enabledCollections = Array.isArray(event.values.enabledCollections)
       ? event.values.enabledCollections.filter((item): item is string => typeof item === "string")
       : collections.filter(col => event.values[`col_${col.slug}`] === true).map(col => col.slug);
     const updated: OpenClawConnection = { ...connection, enabledCollections };
-    const existing = await ctx.settings.getVersioned("connection");
-    await ctx.settings.compareAndSet(
+    const existing = await gate.ctx.settings.getVersioned("connection");
+    await gate.ctx.settings.compareAndSet(
       "connection",
       existing?.revision ?? null,
       JSON.stringify(updated),
@@ -1144,10 +1167,10 @@ export async function openclawAdmin(
     const proposalId = cleanText(event.value, 120);
     if (event.action_id === "reject_proposal") {
       const remaining = await withOpenClawStorageLock("proposals", async () => {
-        const current = await loadProposals(ctx);
+        const current = await loadProposals(gate);
         const next = current.filter(item => item.proposalId !== proposalId);
-        if (ctx.kv) {
-          await ctx.kv.set("pending_proposals", next);
+        if (gate.ctx.kv) {
+          await gate.ctx.kv.set("pending_proposals", next);
         }
         return next;
       });
@@ -1177,7 +1200,7 @@ export async function openclawAdmin(
     if (steerMessage) {
       if (activeTurn.conversationId) {
         const steeredNative = await steerPairedAgentTurn(
-          ctx,
+          gate,
           activeTurn.conversationId,
           steerMessage,
           currentUserId,
@@ -1207,8 +1230,8 @@ export async function openclawAdmin(
           status: "steered",
           lastUpdate: `Queued mid-task steer: "${steerMessage}"`,
         };
-        if (ctx.kv) {
-          await ctx.kv.set("active_turn", activeTurn);
+        if (gate.ctx.kv) {
+          await gate.ctx.kv.set("active_turn", activeTurn);
         }
       }
     }
@@ -1238,8 +1261,8 @@ export async function openclawAdmin(
       );
     }
     if (activeTurn.status === "completed") {
-      if (ctx.kv && !activeTurn.conversationId) {
-        await ctx.kv.delete("active_turn");
+      if (gate.ctx.kv && !activeTurn.conversationId) {
+        await gate.ctx.kv.delete("active_turn");
       }
       return workspacePage(
         connection,
@@ -1279,8 +1302,8 @@ export async function openclawAdmin(
       status: "running",
       lastUpdate: `Site collections visible to @${connection.agentId}: ${colSummary}. Waiting for agent turn completion (or press Steer / Check status).`,
     };
-    if (ctx.kv) {
-      await ctx.kv.set("active_turn", turn);
+    if (gate.ctx.kv) {
+      await gate.ctx.kv.set("active_turn", turn);
     }
     return workspacePage(
       connection,
@@ -1312,6 +1335,20 @@ export async function openclawEditorPanel(
   route: SandboxedRouteContext,
   ctx: PluginContext,
 ): Promise<BlockResponse> {
+  const extraEnv = extractRouteRuntimeEnv(route) ?? extractRouteRuntimeEnv(ctx);
+  const gate = createBridgeBudgetGate(ctx, { label: "route:editor/assistant" });
+  try {
+    return await handleOpenclawEditorPanel(gate, route, extraEnv);
+  } finally {
+    gate.assertWithinBudget();
+  }
+}
+
+async function handleOpenclawEditorPanel(
+  gate: BridgeBudgetGate,
+  route: SandboxedRouteContext,
+  extraEnv?: Record<string, unknown>,
+): Promise<BlockResponse> {
   const role = route.user?.role ?? 0;
   if (role < EDITOR) {
     return {
@@ -1319,8 +1356,7 @@ export async function openclawEditorPanel(
     };
   }
 
-  const extraEnv = extractRouteRuntimeEnv(route) ?? extractRouteRuntimeEnv(ctx);
-  const connection = await loadConnection(ctx, extraEnv);
+  const connection = await loadConnection(gate, extraEnv);
   if (!connection) {
     return {
       blocks: [
@@ -1352,9 +1388,9 @@ export async function openclawEditorPanel(
   const event = parseInteraction(route.input);
   if (event?.type === "form_submit" && event.action_id === "collaborate_entry") {
     const instruction = cleanText(event.values.instruction, 500);
-    if (instruction && ctx.kv) {
+    if (instruction && gate.ctx.kv) {
       await withOpenClawStorageLock("proposals", async () => {
-        const proposals = await loadProposals(ctx);
+        const proposals = await loadProposals(gate);
         proposals.push({
           proposalId: `prop_${Date.now()}`,
           agentId: connection.agentId,
@@ -1364,7 +1400,7 @@ export async function openclawEditorPanel(
           targetTool: "content:collaborate",
           createdAt: new Date().toISOString(),
         });
-        await ctx.kv!.set("pending_proposals", proposals);
+        await gate.ctx.kv!.set("pending_proposals", proposals);
       });
     }
     return {
@@ -1448,15 +1484,27 @@ export async function openclawPairRoute(
   route: SandboxedRouteContext,
   ctx: PluginContext,
 ): Promise<Record<string, unknown>> {
+  const extraEnv = extractRouteRuntimeEnv(route) ?? extractRouteRuntimeEnv(ctx);
+  const gate = createBridgeBudgetGate(ctx, { label: "route:pair" });
+  try {
+    return await handleOpenclawPairRoute(gate, route, extraEnv);
+  } finally {
+    gate.assertWithinBudget();
+  }
+}
+
+async function handleOpenclawPairRoute(
+  gate: BridgeBudgetGate,
+  route: SandboxedRouteContext,
+  extraEnv?: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
   const input =
     typeof route.input === "object" && route.input !== null
       ? (route.input as Record<string, unknown>)
       : {};
-  const extraEnv = extractRouteRuntimeEnv(route) ?? extractRouteRuntimeEnv(ctx);
   const playgroundLocked = isPlaygroundLocked(extraEnv);
   const siteOrigin = resolveSiteOrigin(route);
   const endpointUrl = `${siteOrigin}/_emdash/api/plugins/dinkus-openclaw/pair`;
-  const collections = await discoverSiteCollections(ctx);
 
   // 1. Built-in MCP JSON-RPC 2.0 handler so agents never hit a 404 on MCP initialization
   if (input.jsonrpc === "2.0" && typeof input.method === "string") {
@@ -1539,6 +1587,7 @@ export async function openclawPairRoute(
           },
         };
       }
+      const collections = await discoverSiteCollections(gate);
       const params =
         typeof input.params === "object" && input.params !== null
           ? (input.params as Record<string, unknown>)
@@ -1548,7 +1597,7 @@ export async function openclawPairRoute(
         typeof params.arguments === "object" && params.arguments !== null
           ? (params.arguments as Record<string, unknown>)
           : {};
-      const connState = await loadConnectionState(ctx, extraEnv);
+      const connState = await loadConnectionState(gate, extraEnv, collections);
       const connection = connState.fromPlaygroundEnv ? null : connState.connection;
       const suppliedToken =
         extractSessionTokenHeader(route) ??
@@ -1571,11 +1620,16 @@ export async function openclawPairRoute(
         };
       }
       if (toolName === "emdash_complete_turn") {
-        const completed = await completePairedAgentTurn(ctx, connection, {
-          turnId: args.turnId,
-          reply: args.reply,
-          requireReply: true,
-        });
+        const completed = await completePairedAgentTurn(
+          gate,
+          connection,
+          {
+            turnId: args.turnId,
+            reply: args.reply,
+            requireReply: true,
+          },
+          collections,
+        );
         if (!completed.ok) {
           return {
             jsonrpc: "2.0",
@@ -1594,7 +1648,7 @@ export async function openclawPairRoute(
           },
         };
       }
-      if (toolName === "emdash_submit_proposal" && ctx.kv) {
+      if (toolName === "emdash_submit_proposal" && gate.ctx.kv) {
         const targetCollection = cleanText(args.collection, 60);
         const targetEntryId = cleanText(args.entryId, 80);
         const proposedFields = extractSafeExternalFields(args.proposedFields);
@@ -1625,9 +1679,9 @@ export async function openclawPairRoute(
           createdAt: new Date().toISOString(),
         };
         await withOpenClawStorageLock("proposals", async () => {
-          const proposals = await loadProposals(ctx);
+          const proposals = await loadProposals(gate);
           proposals.push(proposal);
-          await ctx.kv!.set("pending_proposals", proposals);
+          await gate.ctx.kv!.set("pending_proposals", proposals);
         });
         publishOpenClawEvent({
           type: "workspace_sync",
@@ -1644,7 +1698,7 @@ export async function openclawPairRoute(
           },
         };
       }
-      const activeTurn = await pollPairedAgentTurn(ctx);
+      const activeTurn = await pollPairedAgentTurn(gate);
       const scopedCollections = collections.filter(c =>
         connection.enabledCollections.includes(c.slug),
       );
@@ -1669,6 +1723,8 @@ export async function openclawPairRoute(
     }
   }
 
+  const collections = await discoverSiteCollections(gate);
+
   // 2. Agent REST actions (poll_turn / complete_turn / propose) using minted sessionToken
   const action = cleanText(input.action, 40);
   if (action) {
@@ -1680,7 +1736,7 @@ export async function openclawPairRoute(
         message: PLAYGROUND_LOCKED_MESSAGE,
       };
     }
-    const connState = await loadConnectionState(ctx, extraEnv);
+    const connState = await loadConnectionState(gate, extraEnv, collections);
     const connection = connState.fromPlaygroundEnv ? null : connState.connection;
     const token =
       extractSessionTokenHeader(route) ??
@@ -1695,7 +1751,7 @@ export async function openclawPairRoute(
       };
     }
     if (action === "poll_turn") {
-      const activeTurn = await pollPairedAgentTurn(ctx);
+      const activeTurn = await pollPairedAgentTurn(gate);
       const scopedCollections = collections.filter(c =>
         connection.enabledCollections.includes(c.slug),
       );
@@ -1708,12 +1764,17 @@ export async function openclawPairRoute(
       };
     }
     if (action === "complete_turn") {
-      return completePairedAgentTurn(ctx, connection, {
-        turnId: input.turnId,
-        reply: input.reply,
-      });
+      return completePairedAgentTurn(
+        gate,
+        connection,
+        {
+          turnId: input.turnId,
+          reply: input.reply,
+        },
+        collections,
+      );
     }
-    if (action === "propose" && ctx.kv) {
+    if (action === "propose" && gate.ctx.kv) {
       const targetCollection = cleanText(input.collection, 60);
       const targetEntryId = cleanText(input.entryId, 80);
       const proposedFields = extractSafeExternalFields(input.proposedFields);
@@ -1741,9 +1802,9 @@ export async function openclawPairRoute(
         createdAt: new Date().toISOString(),
       };
       await withOpenClawStorageLock("proposals", async () => {
-        const proposals = await loadProposals(ctx);
+        const proposals = await loadProposals(gate);
         proposals.push(proposal);
-        await ctx.kv!.set("pending_proposals", proposals);
+        await gate.ctx.kv!.set("pending_proposals", proposals);
       });
       publishOpenClawEvent({
         type: "workspace_sync",
@@ -1766,8 +1827,8 @@ export async function openclawPairRoute(
     };
   }
   const pairingCode = cleanText(input.pairingCode, 120);
-  const storedCode = ctx.kv ? await ctx.kv.get("pairing_code") : null;
-  const expiresAt = ctx.kv ? await ctx.kv.get("pairing_code_expires_at") : null;
+  const storedCode = gate.ctx.kv ? await gate.ctx.kv.get("pairing_code") : null;
+  const expiresAt = gate.ctx.kv ? await gate.ctx.kv.get("pairing_code_expires_at") : null;
   const isExpired =
     typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || expiresAt <= Date.now();
   if (
@@ -1823,19 +1884,19 @@ export async function openclawPairRoute(
     enabledCollections: collections.map(col => col.slug),
   };
 
-  const existing = await ctx.settings.getVersioned("connection");
-  await ctx.settings.compareAndSet(
+  const existing = await gate.ctx.settings.getVersioned("connection");
+  await gate.ctx.settings.compareAndSet(
     "connection",
     existing?.revision ?? null,
     JSON.stringify(nextConnection),
   );
   if (!pairedAgentPoll) {
     await cancelAllPairedAgentTurns(
-      ctx,
+      gate,
       "Paired direct Gateway URL; pending polling turns were cancelled.",
     );
   }
-  await rotatePairingCode(ctx);
+  await rotatePairingCode(gate);
   publishOpenClawEvent({
     type: "workspace_sync",
     conversationId: "conv_catalog_overview",

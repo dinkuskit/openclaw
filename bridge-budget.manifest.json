@@ -1,0 +1,11 @@
+{
+  "plugin": "@dinkuskit/openclaw",
+  "defaultCeiling": 27,
+  "hardLimit": 30,
+  "entrypoints": [
+    { "surface": "route", "name": "admin", "ceiling": 27 },
+    { "surface": "route", "name": "editor/assistant", "ceiling": 27 },
+    { "surface": "route", "name": "chat", "ceiling": 27 },
+    { "surface": "route", "name": "pair", "ceiling": 27 }
+  ]
+}

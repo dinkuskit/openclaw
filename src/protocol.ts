@@ -414,6 +414,11 @@ export interface OpenClawWorkspaceSnapshot {
   playgroundMode?: boolean;
   playgroundLocked?: boolean;
   streamEndpoint: string;
+  snapshotContinuation?: {
+    pendingCollectionSlugs?: string[];
+    deferredQueryCollections?: string[];
+    legacyMigrationPending?: boolean;
+  };
 }
 
 export interface StreamEventAudience {
